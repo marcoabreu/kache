@@ -120,16 +120,7 @@ fn forward_engine_handed_back(
 }
 
 fn run_engine(mut command: Command, _argv_file: Option<crate::argv_file::ArgvFile>) -> Result<i32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec()).context("starting the Kache engine")
-    }
-    #[cfg(not(unix))]
-    {
-        let status = command.status().context("starting the Kache engine")?;
-        Ok(status.code().unwrap_or(1))
-    }
+    crate::replace::exec_or_wait(&mut command).context("starting the Kache engine")
 }
 
 fn forwarded_command(
@@ -200,7 +191,7 @@ fn engine_only(args: &[OsString]) -> bool {
     let name = std::path::Path::new(arg0.as_ref())
         .file_stem()
         .and_then(|name| name.to_str());
-    if name == Some("cargo") {
+    if name.is_some_and(|name| kache_shims::toolchain::driver(name).is_some()) {
         return true;
     }
     let Some(first) = args.get(1) else {

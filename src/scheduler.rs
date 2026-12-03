@@ -463,6 +463,8 @@ struct Scheduler {
     pool_size: u32,
     wait_timeout: Duration,
     poll_interval: Duration,
+    /// The prefix of a test-wait notice: which runner waits for slots.
+    label: &'static str,
 }
 
 impl MissGuard {
@@ -596,6 +598,7 @@ impl Scheduler {
             pool_size: pool_size.max(1),
             wait_timeout,
             poll_interval,
+            label: "",
         })
     }
 
@@ -997,7 +1000,7 @@ impl Scheduler {
             if let Some(notice) =
                 self.test_wait_notice(request.kind, start.elapsed(), asking, &mut noticed)
             {
-                eprintln!("kache test-runner: {notice}");
+                eprintln!("{notice}");
             }
             match self.collect_permits(request, asking, ticket, start) {
                 WaitStep::Ready(slots) => return Some(slots),
@@ -1055,13 +1058,14 @@ impl Scheduler {
         let busy = (0..self.pool_size)
             .filter(|&index| slot_is_held(&self.permit_path(index)) == Some(true))
             .count() as u32;
-        Some(test_wait_notice(
+        let notice = test_wait_notice(
             waited,
             need,
             &test_holders(&self.root),
             busy.saturating_sub(tests_held(&self.root)),
             kache_store::markers::now_epoch_secs(),
-        ))
+        );
+        Some(format!("{}{notice}", self.label))
     }
 
     /// Take slots above the compile reserve for a test binary.
@@ -1401,31 +1405,47 @@ pub(crate) fn test_wait_notice(
     )
 }
 
+/// What a runner asks [`acquire_test_lease`] for.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseAsk {
+    /// The slots the test binary takes.
+    pub want: TestWant,
+    /// The longest wait for them; `None` waits until granted.
+    pub wait: Option<Duration>,
+    /// The prefix of the wait notice, which names the runner.
+    pub label: &'static str,
+}
+
 /// Take test slots for a test binary from a pool of `pool` slots, waiting at
-/// most `wait`, or until granted when it is `None`. The runner passes
+/// most `ask.wait`, or until granted when it is `None`. The runner passes
 /// [`default_pool_size`].
 ///
 /// `None` means run without a lease: the scheduler directory is unusable,
 /// the pool has no slots above the reserve, the wait timed out, or a
 /// marker could not be locked.
-pub fn acquire_test_lease(
-    cache_dir: &Path,
-    pool: u32,
-    want: TestWant,
-    wait: Option<Duration>,
-) -> Option<TestLease> {
-    match Scheduler::open_with(
-        cache_dir,
-        pool,
-        wait.unwrap_or(Duration::MAX),
-        POLL_INTERVAL,
-    ) {
-        Ok(scheduler) => scheduler.acquire_test_lease(want),
+pub fn acquire_test_lease(cache_dir: &Path, pool: u32, ask: LeaseAsk) -> Option<TestLease> {
+    match open_for_lease(cache_dir, pool, ask) {
+        Ok(scheduler) => scheduler.acquire_test_lease(ask.want),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); running without a lease");
             None
         }
     }
+}
+
+/// Open the scheduler a lease is asked of. It waits at most `ask.wait` and
+/// its wait notice starts with `ask.label`.
+fn open_for_lease(cache_dir: &Path, pool: u32, ask: LeaseAsk) -> Result<Scheduler> {
+    let scheduler = Scheduler::open_with(
+        cache_dir,
+        pool,
+        ask.wait.unwrap_or(Duration::MAX),
+        POLL_INTERVAL,
+    )?;
+    Ok(Scheduler {
+        label: ask.label,
+        ..scheduler
+    })
 }
 
 /// The fewest slots a test binary takes: its last recorded peak RSS in the
@@ -5109,6 +5129,7 @@ mod tests {
             nextest_mode: None,
             rust_test_threads: Some("1".into()),
             pkg_name: Some("lease_fixture".into()),
+            under_harness: false,
         };
         let live_plan = crate::test_runner::plan(&args, &env, Some(dir.path()));
         let identity = FlightIdentity::rustc("nested", &["lib".into()], false).with_key("lease");
@@ -5568,6 +5589,32 @@ mod tests {
             scheduler.test_wait_notice(queue::Kind::Test, Duration::from_secs(11), 3, &mut noticed),
             None
         );
+
+        let labelled = Scheduler {
+            label: "kache fake: ",
+            ..budget_scheduler(dir.path(), 8)
+        };
+        let notice = labelled
+            .test_wait_notice(queue::Kind::Test, threshold, 3, &mut false)
+            .unwrap();
+        assert!(
+            notice.starts_with("kache fake: waited 10s for 3 test slots; tests hold them: heavy"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn the_free_lease_function_passes_the_callers_label() {
+        let dir = temp_cache();
+        let ask = LeaseAsk {
+            want: TestWant::Fixed(1),
+            wait: Some(Duration::from_secs(1)),
+            label: "kache fake: ",
+        };
+        let scheduler = open_for_lease(dir.path(), 4, ask).unwrap();
+        assert_eq!(scheduler.label, "kache fake: ");
+        assert_eq!(scheduler.wait_timeout, Duration::from_secs(1));
+        assert!(acquire_test_lease(dir.path(), 4, ask).is_some());
     }
 
     #[test]
@@ -5985,15 +6032,18 @@ mod tests {
         let holder = budget_scheduler(dir.path(), 4)
             .acquire_test_lease(TestWant::Fixed(3))
             .unwrap();
-        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
+        let ask = |wait| LeaseAsk {
+            want: TestWant::Fixed(1),
+            wait,
+            label: "",
+        };
+        assert!(acquire_test_lease(dir.path(), 4, ask(Some(BUDGET))).is_none());
         let started = Instant::now();
         let (granted, waited) = std::thread::scope(|threads| {
             let waiter = threads.spawn(|| {
                 // The pin is per thread; it keeps lease size independent of host pressure.
                 pressure::force(Some(Level::Calm));
-                let lease = bounded_test_wait(|| {
-                    acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), None)
-                });
+                let lease = bounded_test_wait(|| acquire_test_lease(dir.path(), 4, ask(None)));
                 (lease.is_some(), started.elapsed())
             });
             std::thread::sleep(2 * BUDGET);
@@ -6028,11 +6078,16 @@ mod tests {
     fn acquire_test_lease_fails_open_and_uses_the_given_pool() {
         let dir = temp_cache();
         fs::write(dir.path().join("scheduler"), b"not a directory").unwrap();
-        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
+        let ask = |want| LeaseAsk {
+            want,
+            wait: Some(BUDGET),
+            label: "",
+        };
+        assert!(acquire_test_lease(dir.path(), 4, ask(TestWant::Fixed(1))).is_none());
 
         // A fixed pool, so this holds on a one-CPU host too.
         let dir = temp_cache();
-        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), Some(BUDGET))
+        let lease = acquire_test_lease(dir.path(), 4, ask(TestWant::Elastic(1)))
             .expect("a pool of 4 has three test slots");
         assert_eq!(lease.held(), 3);
         assert!(lease.marker_path().is_absolute());
