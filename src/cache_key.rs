@@ -5629,7 +5629,9 @@ impl StaticLibUse {
             // the member paths (a v1 row would keep serving the old digest).
             Self::LooseCoff => "static-ar-v2-loose-coff",
             Self::Bundled => "static-ar-v8-bundled",
-            Self::Linked => "static-ar-v9",
+            // v10: import libraries and newline-ended name tables now get
+            // the portable COFF digest (a v9 row keeps their path-bound one).
+            Self::Linked => "static-ar-v10",
         }
     }
 }
