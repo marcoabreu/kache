@@ -1538,6 +1538,7 @@ mod tests {
                 local_store: Some("~/my/cache".to_string()),
                 local_max_size: Some("100GiB".to_string()),
                 adaptive_incremental: Some(false),
+                adaptive_store: None,
                 remote: Some(RemoteFileConfig {
                     _type: Some("s3".to_string()),
                     bucket: Some("my-bucket".to_string()),
@@ -2230,6 +2231,7 @@ mod tests {
                 clean_incremental: Some(false),
                 preserve_incremental: Some(true),
                 adaptive_incremental: Some(false),
+                adaptive_store: None,
                 seed_incremental: None,
                 incremental_seed_from: None,
                 unstable: Default::default(),
