@@ -1768,15 +1768,12 @@ impl StoreLock {
             .open(path)?)
     }
 
-    fn finish(mut file: fs::File, path: &Path, mark: bool) -> Result<Self> {
-        // The pid is diagnostic (ownership is the OS lock's), but the write
-        // also refreshes the mtime the key-lock and flight sweeps age by.
-        if mark {
-            use std::io::{Seek, SeekFrom, Write};
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            write!(file, "{}", std::process::id())?;
-        }
+    fn finish(mut file: fs::File, path: &Path) -> Result<Self> {
+        // Diagnostic only: lock ownership is determined exclusively by the OS.
+        use std::io::{Seek, SeekFrom, Write};
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        write!(file, "{}", std::process::id())?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -1789,12 +1786,10 @@ impl StoreLock {
     /// `lock` returns false when the file is held elsewhere. `after_open`
     /// runs between the open and the lock, where an unlink by the sweep does
     /// its damage; production passes a no-op and tests stage the race there.
-    /// With `mark`, the holder's pid is written into the file.
     fn acquire_current(
         path: &Path,
         mut lock: impl FnMut(&fs::File) -> Result<bool>,
         mut after_open: impl FnMut(),
-        mark: bool,
     ) -> Result<Option<Self>> {
         for _ in 0..LOCK_OPEN_ATTEMPTS {
             let file = Self::open(path)?;
@@ -1806,7 +1801,7 @@ impl StoreLock {
                 kache_fs::handle_identity(&file),
                 kache_fs::file_identity(path),
             ) {
-                return Ok(Some(Self::finish(file, path, mark)?));
+                return Ok(Some(Self::finish(file, path)?));
             }
             // Closing the handle releases the lock on the unlinked file.
         }
@@ -1834,21 +1829,12 @@ impl StoreLock {
                 Ok(true)
             },
             || {},
-            true,
         )?;
         lock.ok_or_else(|| anyhow::anyhow!("blocking lock on {} reported busy", path.display()))
     }
 
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
-        Self::acquire_current(path, Self::try_lock_file, || {}, true)
-    }
-
-    /// [`StoreLock::try_acquire`] without writing the holder's pid, which
-    /// costs a filesystem transaction on every acquire. Use it for the
-    /// scheduler's permit and recovery slots, taken on every compile. Not for
-    /// a lock file a sweep ages by mtime: the pid write is what refreshes it.
-    pub fn try_acquire_unmarked(path: &Path) -> Result<Option<Self>> {
-        Self::acquire_current(path, Self::try_lock_file, || {}, false)
+        Self::acquire_current(path, Self::try_lock_file, || {})
     }
 
     /// Leave `note` beside the lock for peers that find it held
