@@ -10500,9 +10500,10 @@ fn cache_key_ignores_linker_path() {
 }
 
 #[test]
-fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
-    // Only a native MSVC link keys a lone `.res` link-arg by its bytes; a
-    // unit that does not link there still keys the path as spelled.
+fn a_resource_path_does_not_key_a_unit_that_runs_no_linker() {
+    // rustc reads no link argument for an rlib, so a lone `.res` link-arg
+    // folds as a constant there. A link that is not native MSVC keeps the
+    // spelling (codegen_link_argument_folds_inputs_only_where_their_path_is_unread).
     let _lock = key_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("lib.rs");
@@ -10525,10 +10526,10 @@ fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
         )
         .unwrap()
     };
-    assert_ne!(
+    assert_eq!(
         key(r"C:\one\resource.res"),
         key(r"C:\two\resource.res"),
-        "off a native MSVC link the resource path stays in the key"
+        "a unit that runs no linker keys no resource path"
     );
 }
 
