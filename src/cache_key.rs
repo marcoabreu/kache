@@ -5625,7 +5625,9 @@ impl StaticLibUse {
     fn memo_namespace(self) -> &'static str {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
-            Self::LooseCoff => "static-ar-v1-loose-coff",
+            // v2: the loose digest maps the archive's directory out of
+            // the member paths (a v1 row would keep serving the old digest).
+            Self::LooseCoff => "static-ar-v2-loose-coff",
             Self::Bundled => "static-ar-v8-bundled",
             Self::Linked => "static-ar-v9",
         }
@@ -7711,7 +7713,9 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 /// [`crate::native_archive::portable_coff_archive_digest`], with the
 /// archive's own directory mapped out of its member and object names. The fallback
 /// hashes the raw bytes and filename for a regular archive bundled by an
-/// rlib-only compile. Other uses retain the lexical absolute path because
+/// rlib-only compile; a [`StaticLibUse::LooseCoff`] archive adds a variant
+/// with the same directory mapping, which the rlib may be stored under once
+/// the store proves it unpacked the archive's members. Other uses retain the lexical absolute path because
 /// linkers can expose `archive-path(member)`. Thin archives have external
 /// members and are uncacheable.
 fn compute_static_lib_hash_for(
@@ -7739,9 +7743,10 @@ fn compute_static_lib_hash_for(
 
     // LINK reads the archive's members, not its path. The paths `cc` wrote
     // into an MSVC library name the objects beside it, so the archive's own
-    // directory is mapped out of them and every other byte is keyed. Only a
-    // link: an rlib or staticlib copies those members, paths included, into
-    // its output, so it stays bound to them.
+    // directory is mapped out of them and every other byte is keyed. An rlib
+    // or staticlib copies those members, paths included, into its output, so
+    // its primary key stays bound to them; an rlib that unpacks them gets the
+    // mapped digest only as its certified loose variant (below).
     if usage == StaticLibUse::Linked
         && let Some(dir) = path.parent()
         && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
@@ -7786,23 +7791,36 @@ fn compute_static_lib_hash_for(
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(&bytes);
     let raw = format!("{prefix}:{}", hasher.finalize().to_hex());
-    if usage == StaticLibUse::LooseCoff
-        && is_native_archive_path(path)
-        && let Some(digest) = crate::native_archive::loose_coff_digest(&bytes)
-    {
+    if usage == StaticLibUse::LooseCoff && is_native_archive_path(path) {
+        // The members rustc unpacks into the rlib carry the paths `cc` wrote
+        // for the objects beside the archive: in the `//` table, each
+        // object's `S_OBJNAME` and what derives from them. Mapping the
+        // archive's own directory out of those, as a linking unit does, lets a
+        // checkout with another build directory of the same length restore
+        // this rlib. The restored rlib keeps the storing checkout's object
+        // paths in those member names and debug records; nothing else in it
+        // differs, and every other byte of the library stays keyed.
+        let file_name = path
+            .file_name()
+            .context("missing archive filename")?
+            .as_encoded_bytes();
+        let portable = path.parent().and_then(|dir| {
+            crate::native_archive::portable_coff_archive_digest(
+                &bytes,
+                dir.as_os_str().as_encoded_bytes(),
+            )
+        });
+        let (domain, prefix, digest) = match portable {
+            Some(digest) => (b"coff-rlib-members.v2".as_slice(), "coff-rlib-v2", digest),
+            None => match crate::native_archive::loose_coff_digest(&bytes) {
+                Some(digest) => (b"coff-rlib-members.v1".as_slice(), "coff-rlib-v1", digest),
+                None => return Ok(raw),
+            },
+        };
         let mut hasher = blake3::Hasher::new();
-        fold_field(
-            &mut hasher,
-            b"coff-rlib-members.v1",
-            path.file_name()
-                .context("missing archive filename")?
-                .as_encoded_bytes(),
-        );
+        fold_field(&mut hasher, domain, file_name);
         hasher.update(digest.as_bytes());
-        return Ok(format!(
-            "{raw}\0coff-rlib-v1:{}",
-            hasher.finalize().to_hex()
-        ));
+        return Ok(format!("{raw}\0{prefix}:{}", hasher.finalize().to_hex()));
     }
     Ok(raw)
 }
