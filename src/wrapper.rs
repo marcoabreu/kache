@@ -4295,39 +4295,6 @@ fn run_parsed_rustc(
                 "adaptive active",
                 key_record,
             );
-        } else if let Some(unit) = adaptive_unit.as_ref()
-            // A stored output may already exist for the changed source: with
-            // `adaptive_store` the seed waits for the key's lookups and takes
-            // its donor in the lane after them.
-            && !config.adaptive_store
-            && automatic_seeding_enabled(config, args)
-            && let Some(mut lease) = unit.try_source_changed_seed()
-        {
-            let _ = prepare_worktree_compiler_args(config, args, &mut lease);
-            if lease.worktree_portable() && !lease.needs_worktree_donor() {
-                return pre_key_adaptive_lane(
-                    config,
-                    compiler,
-                    args,
-                    start,
-                    invocation_start_ns,
-                    extra_inputs,
-                    (
-                        extra_inputs_hash_stats,
-                        extra_inputs_too_new,
-                        extra_inputs_key_ms,
-                    ),
-                    extra_inputs_guard_inputs,
-                    (workspace_root.as_deref(), current_dir.as_deref()),
-                    &key_env,
-                    (crate_name, &event_root),
-                    lease,
-                    "automatic worktree seed",
-                    key_record,
-                );
-            }
-            // No compatible donor: preserve learning and use the usual key.
-            let _ = lease.finish(CompileOutcome::CompileError);
         }
     }
     let rustc_route = volume_route_path_rustc(args);
@@ -4863,7 +4830,7 @@ fn run_parsed_rustc(
                 "adaptive seed",
                 Some((&cache_key, key_ms, key_hash_stats, lookup_ms)),
                 key_record,
-                config.adaptive_store,
+                true,
             )? {
                 AdaptiveExit::Done(exit_code) => Ok(exit_code),
                 // The key above may be a prediction, which may not store:
@@ -6864,7 +6831,7 @@ struct Precompiled {
     /// What the deferred key recorded for the event. The keyed flow the
     /// compile re-enters continues this record.
     key_record: KeyEventRecord,
-    /// The compile ran in a managed incremental lane (`cache.adaptive_store`).
+    /// The compile ran in a managed incremental lane.
     /// Storing it must leave that unit's policy state as the lane left it.
     incremental: bool,
 }
@@ -7106,7 +7073,7 @@ fn adaptive_compile_before_key(
     let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     let _ = lease.finish(outcome);
-    if ctx.config.adaptive_store && outcome == CompileOutcome::Success {
+    if outcome == CompileOutcome::Success {
         tracing::debug!(
             "{}: storing what its deferred adaptive seed produced",
             ctx.crate_name
@@ -7149,10 +7116,11 @@ fn adaptive_compile_before_key(
 }
 
 /// A lane that compiles before any key: `adaptive active` and `automatic
-/// worktree seed`. With `cache.adaptive_store` the store is opened and the
-/// package's build-script inputs resolved before the compile, so a successful
-/// compile is keyed from the closure it emitted and stored, as a deferred
-/// compile is. Without a store it runs as a plain adaptive passthrough.
+/// worktree seed`. The store is opened and the package's build-script inputs
+/// resolved before the compile, so a successful compile is keyed from the
+/// closure it emitted and stored, as a deferred compile is. Without a store
+/// (a secondary invocation, or one that cannot open it) it runs as a plain
+/// adaptive passthrough.
 #[allow(clippy::too_many_arguments)]
 fn pre_key_adaptive_lane(
     config: &Config,
@@ -7174,7 +7142,7 @@ fn pre_key_adaptive_lane(
     reason: &'static str,
     key_record: KeyEventRecord,
 ) -> Result<i32> {
-    let store = (config.adaptive_store && args.is_primary)
+    let store = args.is_primary
         .then(|| {
             open_primary_and_fallback_for(
                 config,
@@ -9259,7 +9227,7 @@ const MAX_SEED_DONOR_TARGETS: usize = 128;
 enum AdaptiveExit {
     /// The compile ran and its event is logged: this is the exit code.
     Done(i32),
-    /// The compile succeeded and `cache.adaptive_store` asks to store it.
+    /// The compile succeeded and is to be stored.
     /// The store logs its event.
     Store(Box<AdaptiveCompiled>),
 }

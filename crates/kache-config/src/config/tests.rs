@@ -1109,22 +1109,6 @@ fn hermetic_build_scripts_are_off_by_default_and_obey_env_precedence() {
 }
 
 #[test]
-fn adaptive_store_is_off_by_default_and_obeys_env_precedence() {
-    let _lock = config_path_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    let _config = set_kache_config_for_test(&config_path);
-    let _missing = NamedEnvGuard::remove("KACHE_ADAPTIVE_STORE");
-    assert!(!Config::load().unwrap().adaptive_store);
-    std::fs::write(&config_path, "[cache]\nadaptive_store = true\n").unwrap();
-    assert!(Config::load().unwrap().adaptive_store);
-    for (value, on) in [("0", false), ("1", true)] {
-        let _env = NamedEnvGuard::set("KACHE_ADAPTIVE_STORE", value);
-        assert_eq!(Config::load().unwrap().adaptive_store, on, "{value}");
-    }
-}
-
-#[test]
 fn image_sharing_requires_an_explicit_digest_and_respects_ignore_env() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
@@ -3700,7 +3684,6 @@ fn test_file_config_roundtrip() {
             clean_incremental: Some(false),
             preserve_incremental: Some(true),
             adaptive_incremental: Some(false),
-            adaptive_store: None,
             seed_incremental: None,
             incremental_seed_from: None,
             unstable: Default::default(),
@@ -4388,7 +4371,6 @@ fn test_config_store_dir() {
         clean_incremental: true,
         preserve_incremental: false,
         adaptive_incremental: true,
-        adaptive_store: false,
         seed_incremental: true,
         incremental_seed_from: None,
         unstable: Default::default(),
@@ -4498,7 +4480,6 @@ fn test_config_index_db_path() {
         clean_incremental: true,
         preserve_incremental: false,
         adaptive_incremental: true,
-        adaptive_store: false,
         seed_incremental: true,
         incremental_seed_from: None,
         unstable: Default::default(),
@@ -4604,7 +4585,6 @@ fn test_config_event_log_path() {
         clean_incremental: true,
         preserve_incremental: false,
         adaptive_incremental: true,
-        adaptive_store: false,
         seed_incremental: true,
         incremental_seed_from: None,
         unstable: Default::default(),
@@ -4777,7 +4757,6 @@ fn test_config_socket_path() {
         clean_incremental: true,
         preserve_incremental: false,
         adaptive_incremental: true,
-        adaptive_store: false,
         seed_incremental: true,
         incremental_seed_from: None,
         unstable: Default::default(),
@@ -5619,7 +5598,6 @@ fn test_save_and_load_file_config() {
             clean_incremental: None,
             preserve_incremental: None,
             adaptive_incremental: None,
-            adaptive_store: None,
             seed_incremental: None,
             incremental_seed_from: None,
             unstable: Default::default(),

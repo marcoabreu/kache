@@ -139,7 +139,6 @@ mod tests {
             clean_incremental: true,
             preserve_incremental: false,
             adaptive_incremental: true,
-            adaptive_store: false,
             seed_incremental: true,
             incremental_seed_from: None,
             unstable: Default::default(),

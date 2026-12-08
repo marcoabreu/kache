@@ -260,11 +260,6 @@ pub struct Config {
     /// artifact caching. Enabled by default; `preserve_incremental` remains the
     /// explicit force mode.
     pub adaptive_incremental: bool,
-    /// Also store what an adaptive incremental compile produced, keyed from
-    /// the closure rustc emitted, so other checkouts and later builds can
-    /// restore it. The unit keeps its private incremental state. Off by
-    /// default: `KACHE_ADAPTIVE_STORE=1` / `[cache] adaptive_store = true`.
-    pub adaptive_store: bool,
     /// Seed private incremental state from compatible local Cargo targets.
     /// Enabled by default; `KACHE_SEED_INCREMENTAL=0` opts out.
     pub seed_incremental: bool,
@@ -1181,7 +1176,6 @@ pub struct CacheFileConfig {
     pub clean_incremental: Option<bool>,
     pub preserve_incremental: Option<bool>,
     pub adaptive_incremental: Option<bool>,
-    pub adaptive_store: Option<bool>,
     pub seed_incremental: Option<bool>,
     pub incremental_seed_from: Option<String>,
     pub unstable: Option<bool>,
@@ -1565,7 +1559,6 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_CLEAN_INCREMENTAL",
     "KACHE_PRESERVE_INCREMENTAL",
     "KACHE_ADAPTIVE_INCREMENTAL",
-    "KACHE_ADAPTIVE_STORE",
     "KACHE_SEED_INCREMENTAL",
     "KACHE_INCREMENTAL_SEED_FROM",
     "KACHE_UNSTABLE",
@@ -1670,7 +1663,6 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_CLEAN_INCREMENTAL", "cache.clean_incremental"),
     ("KACHE_PRESERVE_INCREMENTAL", "cache.preserve_incremental"),
     ("KACHE_ADAPTIVE_INCREMENTAL", "cache.adaptive_incremental"),
-    ("KACHE_ADAPTIVE_STORE", "cache.adaptive_store"),
     ("KACHE_SEED_INCREMENTAL", "cache.seed_incremental"),
     ("KACHE_INCREMENTAL_SEED_FROM", "cache.incremental_seed_from"),
     ("KACHE_UNSTABLE", "cache.unstable"),
@@ -2142,17 +2134,6 @@ impl Config {
                         .and_then(|c| c.adaptive_incremental)
                         .unwrap_or(true)
                 });
-
-        let adaptive_store = env_or_ignored_for(invocation, "KACHE_ADAPTIVE_STORE", ignore_env)
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or_else(|_| {
-                file_config
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.cache.as_ref())
-                    .and_then(|c| c.adaptive_store)
-                    .unwrap_or(false)
-            });
 
         let seed_incremental = env_or_ignored_for(invocation, "KACHE_SEED_INCREMENTAL", ignore_env)
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -2916,7 +2897,6 @@ impl Config {
             clean_incremental,
             preserve_incremental,
             adaptive_incremental,
-            adaptive_store,
             seed_incremental,
             unstable,
             incremental_seed_from: env_or_ignored_for(

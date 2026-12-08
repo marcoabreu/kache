@@ -1,8 +1,8 @@
-//! `cache.adaptive_store`: an adaptive incremental compile is stored as well,
-//! so the same sources restore it once its private incremental state is gone,
-//! while the unit itself keeps compiling incrementally.
+//! An adaptive incremental compile is stored as well, so the same sources
+//! restore it once its private incremental state is gone, while the unit
+//! itself keeps compiling incrementally.
 //!
-//! One test drives three fixture packages through one daemon and store, each
+//! One test drives two fixture packages through one daemon and store, each
 //! in its own thread: the store-up cost of a fresh cache is paid once, and the
 //! phases overlap.
 
@@ -23,8 +23,6 @@ struct Fixture<'a> {
     package: &'static str,
     project: PathBuf,
     cache: &'a Path,
-    /// `KACHE_ADAPTIVE_STORE`.
-    store: bool,
     /// `KACHE_DEFERRED_DISCOVERY`: off keys every unit before it compiles,
     /// so a seed takes the lane after the key's lookups.
     deferred: bool,
@@ -35,7 +33,6 @@ impl Fixture<'_> {
         root: &Path,
         cache: &'a Path,
         package: &'static str,
-        store: bool,
         deferred: bool,
     ) -> Fixture<'a> {
         let project = root.join(package);
@@ -51,7 +48,6 @@ impl Fixture<'_> {
             package,
             project,
             cache,
-            store,
             deferred,
         }
     }
@@ -105,7 +101,6 @@ impl Fixture<'_> {
         .env("CARGO_BUILD_BUILD_DIR", self.target())
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
-        .env("KACHE_ADAPTIVE_STORE", if self.store { "1" } else { "0" })
         .env(
             "KACHE_DEFERRED_DISCOVERY",
             if self.deferred { "1" } else { "0" },
@@ -188,32 +183,17 @@ fn keyed_seed(fixture: &Fixture<'_>) {
     assert_restored(fixture, 2, 2);
 }
 
-/// Without `cache.adaptive_store` a seed stays a private passthrough.
-fn seed_without_store(fixture: &Fixture<'_>) {
-    assert_result(&fixture.build(0, 1).0, "miss");
-    let (seed, _) = fixture.build(1, 2);
-    assert_result(&seed, "passthrough");
-    assert!(
-        seed["passthrough_reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("adaptive seed")),
-        "event: {seed:#}"
-    );
-}
-
 #[test]
-fn adaptive_store_stores_each_incremental_lane_and_is_opt_in() {
+fn an_adaptive_incremental_compile_is_stored_in_each_lane() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
-    let deferred = Fixture::new(root.path(), cache.path(), "store-deferred", true, true);
-    let keyed = Fixture::new(root.path(), cache.path(), "store-keyed", true, false);
-    let off = Fixture::new(root.path(), cache.path(), "store-off", false, true);
+    let deferred = Fixture::new(root.path(), cache.path(), "store-deferred", true);
+    let keyed = Fixture::new(root.path(), cache.path(), "store-keyed", false);
     std::thread::scope(|scope| {
         let phases = [
             scope.spawn(|| deferred_seed_and_active_edit(&deferred)),
             scope.spawn(|| keyed_seed(&keyed)),
-            scope.spawn(|| seed_without_store(&off)),
         ];
         for phase in phases {
             if let Err(panic) = phase.join() {
