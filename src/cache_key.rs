@@ -4799,7 +4799,13 @@ fn compute_key_into(
         file_hasher,
         loose_coff,
     )?;
-    if native_archives.bundled.is_empty() || native_archives.bundled.iter().any(|b| b.packed) {
+    // A packed archive is one member whose bytes the portable digest does not
+    // describe. With nothing bundled (a `-bundle` library such as mlua-sys's
+    // lua5.3, linked only by the final binary), the archives in the `-L` dirs
+    // reach the key only through the directory scan, and the store keeps the
+    // portable key only for an rlib that carries no native member at all
+    // (the wrapper's bundle audit).
+    if native_archives.bundled.iter().any(|b| b.packed) {
         hasher.loose_coff = None;
     }
     // An rlib that bundles an archive the key did not hash is refused at

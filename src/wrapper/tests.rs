@@ -15047,6 +15047,28 @@ fn only_complete_loose_bundles_with_all_object_occurrences_get_the_coff_key() {
 }
 
 #[test]
+fn an_rlib_that_bundles_nothing_is_certified_only_without_native_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("lua5.3.lib");
+    std::fs::write(&archive, ar_archive(&["lapi.obj"])).unwrap();
+    // `-lstatic:-bundle=lua5.3`: the scan keyed the archive, nothing bundles it.
+    let deps = keyed_native(vec![archive], Vec::new(), vec![temp.path().to_owned()]);
+    let args = rustc_args(&["rustc", "lib.rs", "--crate-type", "rlib"]);
+    let check = |entries: &[(&str, &[u8])]| {
+        let artifacts = rlib_artifacts(temp.path(), entries);
+        let mut loose = false;
+        let audit = audit_native_bundle(&args, &artifacts, &deps, Some(&mut loose)).unwrap();
+        (audit, loose)
+    };
+    assert_eq!(check(&[("lib.rmeta", b"xx")]), (None, true));
+    // A member the scanned archive could have supplied keeps the raw key.
+    assert_eq!(
+        check(&[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),
+        (None, false)
+    );
+}
+
+#[test]
 fn loose_coff_proof_inspects_original_rlib_members_before_import_filtering() {
     let temp = tempfile::tempdir().unwrap();
     let archive = temp.path().join("dep.lib");

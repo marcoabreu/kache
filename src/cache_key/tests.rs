@@ -22907,10 +22907,17 @@ mod build_script_target_paths {
                 "-Zpacked-bundled-libs",
                 "-lstatic=foo",
             ],
-            vec!["--target=x86_64-pc-windows-msvc"],
             vec!["--target=x86_64-unknown-linux-gnu", "-lstatic=foo"],
         ] {
             assert!(make_key(&flags).1.loose_coff_key.is_none(), "{flags:?}");
+        }
+        // Nothing bundled: the scanned archives still key portably, so an rlib
+        // whose audit finds no native member can be stored under it.
+        for flags in [
+            vec!["--target=x86_64-pc-windows-msvc"],
+            vec!["--target=x86_64-pc-windows-msvc", "-lstatic:-bundle=foo"],
+        ] {
+            assert!(make_key(&flags).1.loose_coff_key.is_some(), "{flags:?}");
         }
         let changed = crate::native_archive::indexed_coff_archive_for_tests(b"modified");
         for p in [&path, &alias] {
