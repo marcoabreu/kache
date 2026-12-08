@@ -2170,6 +2170,125 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     );
 }
 
+/// A manifest a build script hands every unit as `/MANIFESTINPUT:<package
+/// dir>/app.xml` keys a native MSVC link by its bytes and place, not by the
+/// checkout it sits in, so another worktree's link of the same bytes shares
+/// the key.
+#[test]
+fn windows_manifest_input_keys_by_bytes_not_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let arg = |name: &str| {
+        if cfg!(windows) {
+            dir.path().join(name).join("app.xml")
+        } else {
+            PathBuf::from(format!("C:/{name}/app.xml"))
+        }
+    };
+    let invocation = client_invocation(dir.path(), &[]);
+    let file_hasher = FileHasher::new_for(&invocation);
+    let (first_arg, moved_arg) = (arg("checkout-a"), arg("checkout-b"));
+    let (first, moved) = (
+        file_hasher.resolve_path(&first_arg).unwrap(),
+        file_hasher.resolve_path(&moved_arg).unwrap(),
+    );
+    for (path, description) in [(&first, "app"), (&moved, "app")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, windows_test_manifest(description)).unwrap();
+    }
+    let key = |manifest: &Path| -> Result<String> {
+        let argv = vec![
+            "rustc".into(),
+            "--crate-type=bin".into(),
+            "-Clink-arg=/MANIFEST:EMBED".into(),
+            format!("-Clink-arg=/MANIFESTINPUT:{}", manifest.display()),
+        ];
+        let args = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        fold_native_windows_msvc_identity_for(
+            &mut hasher,
+            &args,
+            WINDOWS_RUSTC_VERSION,
+            true,
+            &file_hasher,
+            |_, architecture, _, search_dirs| {
+                assert_eq!(
+                    search_dirs.files,
+                    [WindowsLinkInput::Manifest(manifest.to_path_buf())]
+                );
+                Ok(crate::native_link_key::WindowsMsvcIdentity {
+                    linker: "LINK 14".into(),
+                    compiler: "cl".into(),
+                    toolset: "14".into(),
+                    sdk: "10".into(),
+                    ucrt: "10".into(),
+                    architecture: architecture.into(),
+                    wrapper: None,
+                    manifest_tool: Some((PathBuf::from("mt.exe"), "mt 10".into())),
+                    libraries: BTreeMap::new(),
+                })
+            },
+            &invocation,
+        )?;
+        Ok(hasher.finalize().to_hex().to_string())
+    };
+    let original = key(&first_arg).unwrap();
+    assert_eq!(
+        key(&moved_arg).unwrap(),
+        original,
+        "the same manifest in another checkout keys alike"
+    );
+    std::fs::write(&moved, windows_test_manifest("edited")).unwrap();
+    assert_ne!(
+        key(&moved_arg).unwrap(),
+        original,
+        "the moved manifest's bytes still reach the key"
+    );
+}
+
+/// The generic codegen fields fold a Windows link input named alone as its
+/// constant where its path is never read for the output: a native MSVC link
+/// keys its bytes instead, and a compile that runs no linker reads no link
+/// argument. Everything else keeps its spelling.
+#[test]
+fn codegen_link_argument_folds_inputs_only_where_their_path_is_unread() {
+    let manifest = r"/MANIFESTINPUT:C:\w\a\apps\console\app.xml";
+    let moved = r"-manifestinput:C:\w\b\apps\console\app.xml";
+    let resource = r"C:\w\target\debug\build\app-1\out\resource.res";
+    for (native_windows_msvc, links) in [(true, true), (false, false)] {
+        for value in [manifest, moved] {
+            assert_eq!(
+                codegen_link_argument("link-arg", value, native_windows_msvc, links),
+                WINDOWS_MANIFEST_ARGUMENT,
+                "{value} msvc={native_windows_msvc} links={links}"
+            );
+        }
+        assert_eq!(
+            codegen_link_argument("link-arg", resource, native_windows_msvc, links),
+            WINDOWS_RESOURCE_ARGUMENT
+        );
+    }
+    // Another linker, or a link kache does not model, keeps the path.
+    for value in [manifest, resource] {
+        assert_eq!(codegen_link_argument("link-arg", value, false, true), value);
+    }
+    for (key, value) in [
+        ("link-arg", "/MANIFESTINPUT:app.xml"),
+        ("link-arg", "/MANIFEST:EMBED"),
+        ("link-args", manifest),
+        ("link-arg", r"/DEF:C:\w\exports.def"),
+        ("link-arg", r"C:\w\extra.obj"),
+        ("profile-use", r"C:\w\app.profdata"),
+    ] {
+        for (native_windows_msvc, links) in [(true, true), (false, false)] {
+            assert_eq!(
+                codegen_link_argument(key, value, native_windows_msvc, links),
+                value,
+                "{key}={value}"
+            );
+        }
+    }
+}
+
 #[test]
 fn windows_resource_hash_rejects_truncated_headers_and_renamed_containers() {
     let dir = tempfile::tempdir().unwrap();
