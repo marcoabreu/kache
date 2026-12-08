@@ -641,7 +641,9 @@ impl PathNormalizer {
     /// machine-local identity instead of guessing.
     pub(crate) fn source_path_identity(&self, path: &Path) -> Option<Vec<u8>> {
         let input = path.as_os_str().to_str()?;
-        let winner = self.source_rule_for_path(path)?;
+        let winner = self
+            .source_rule_for_path(path)
+            .or_else(|| self.source_rule_matching(input, strip_source_prefix))?;
         depinfo_sentinel_for_source(&winner.source_sentinel)?;
         let remainder = strip_source_prefix(input, &winner.prefix)?;
         let remainder = remainder
@@ -658,11 +660,23 @@ impl PathNormalizer {
 
     fn source_rule_for_path<'a>(&'a self, path: &Path) -> Option<&'a Rule> {
         let input = path.as_os_str().to_str()?;
+        self.source_rule_matching(input, strip_exact_prefix)
+    }
+
+    /// The rule that owns `input`, with `strip` deciding whether a prefix
+    /// matches. Byte-literal for the dep-info source roots, whose aliases are
+    /// the spellings themselves; [`strip_source_prefix`] only as the key's
+    /// fallback.
+    fn source_rule_matching<'a>(
+        &'a self,
+        input: &str,
+        strip: impl for<'s> Fn(&'s str, &str) -> Option<&'s str>,
+    ) -> Option<&'a Rule> {
         self.rules
             .iter()
             .filter(|rule| !rule.prefix.is_empty())
             .filter_map(|rule| {
-                strip_source_prefix(input, &rule.prefix)?;
+                strip(input, &rule.prefix)?;
                 if !configured_prefix_boundaries_match(input, 0, rule.prefix.len(), &rule.prefix) {
                     return None;
                 }
@@ -1366,6 +1380,11 @@ fn leak_window(value: &str, idx: usize, prefix_len: usize) -> &str {
         .find(|&offset| offset >= raw_end)
         .expect("the string length always bounds the requested window");
     &value[start..end]
+}
+
+/// The rest of `input` after `prefix`, byte for byte.
+fn strip_exact_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input.strip_prefix(prefix)
 }
 
 /// The rest of `input` after the root `prefix` names, or `None` when it
