@@ -4368,20 +4368,18 @@ fn compute_key_into(
         })
         .collect();
     codegen_opts.sort_by_key(|(k, _)| k.as_str());
-    // A native MSVC link keys a compiled resource named alone by its bytes
-    // and place in the MSVC identity below, so its path stays out here.
+    // A native MSVC link keys a compiled resource or a manifest named alone
+    // by its bytes and place in the MSVC identity below, so its path stays
+    // out here ([`codegen_link_argument`]).
     let native_windows_msvc =
         is_native_windows_msvc_link(args, &rustc_version, cfg!(target_os = "windows"), |rustc| {
             get_rustc_version_for(rustc, invocation)
         })?;
+    let links = args.is_test || args.invokes_linker();
     for (key, value) in &codegen_opts {
         fold_field(&mut hasher, b"codegen_key:", key.as_bytes());
         if let Some(v) = value {
-            let v = if native_windows_msvc && is_keyed_windows_resource(key, v) {
-                WINDOWS_RESOURCE_ARGUMENT
-            } else {
-                v
-            };
+            let v = codegen_link_argument(key, v, native_windows_msvc, links);
             // `-Clink-arg=`, `-Clink-args=…`, `-Cprofile-use=…`, etc. can
             // carry absolute paths. None of these go through
             // PathNormalizer (they're rustc-controlled flags, not env);
@@ -4799,7 +4797,13 @@ fn compute_key_into(
         file_hasher,
         loose_coff,
     )?;
-    if native_archives.bundled.is_empty() || native_archives.bundled.iter().any(|b| b.packed) {
+    // A packed archive is one member whose bytes the portable digest does not
+    // describe. With nothing bundled (a `-bundle` library such as mlua-sys's
+    // lua5.3, linked only by the final binary), the archives in the `-L` dirs
+    // reach the key only through the directory scan, and the store keeps the
+    // portable key only for an rlib that carries no native member at all
+    // (the wrapper's bundle audit).
+    if native_archives.bundled.iter().any(|b| b.packed) {
         hasher.loose_coff = None;
     }
     // An rlib that bundles an archive the key did not hash is refused at
@@ -5625,9 +5629,13 @@ impl StaticLibUse {
     fn memo_namespace(self) -> &'static str {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
-            Self::LooseCoff => "static-ar-v1-loose-coff",
+            // v2: the loose digest maps the archive's directory out of
+            // the member paths (a v1 row would keep serving the old digest).
+            Self::LooseCoff => "static-ar-v2-loose-coff",
             Self::Bundled => "static-ar-v8-bundled",
-            Self::Linked => "static-ar-v9",
+            // v10: import libraries and newline-ended name tables now get
+            // the portable COFF digest (a v9 row keeps their path-bound one).
+            Self::Linked => "static-ar-v10",
         }
     }
 }
@@ -7718,7 +7726,9 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 /// [`crate::native_archive::portable_coff_archive_digest`], with the
 /// archive's own directory mapped out of its member and object names. The fallback
 /// hashes the raw bytes and filename for a regular archive bundled by an
-/// rlib-only compile. Other uses retain the lexical absolute path because
+/// rlib-only compile; a [`StaticLibUse::LooseCoff`] archive adds a variant
+/// with the same directory mapping, which the rlib may be stored under once
+/// the store proves it unpacked the archive's members. Other uses retain the lexical absolute path because
 /// linkers can expose `archive-path(member)`. Thin archives have external
 /// members and are uncacheable.
 fn compute_static_lib_hash_for(
@@ -7746,9 +7756,10 @@ fn compute_static_lib_hash_for(
 
     // LINK reads the archive's members, not its path. The paths `cc` wrote
     // into an MSVC library name the objects beside it, so the archive's own
-    // directory is mapped out of them and every other byte is keyed. Only a
-    // link: an rlib or staticlib copies those members, paths included, into
-    // its output, so it stays bound to them.
+    // directory is mapped out of them and every other byte is keyed. An rlib
+    // or staticlib copies those members, paths included, into its output, so
+    // its primary key stays bound to them; an rlib that unpacks them gets the
+    // mapped digest only as its certified loose variant (below).
     if usage == StaticLibUse::Linked
         && let Some(dir) = path.parent()
         && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
@@ -7793,23 +7804,36 @@ fn compute_static_lib_hash_for(
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(&bytes);
     let raw = format!("{prefix}:{}", hasher.finalize().to_hex());
-    if usage == StaticLibUse::LooseCoff
-        && is_native_archive_path(path)
-        && let Some(digest) = crate::native_archive::loose_coff_digest(&bytes)
-    {
+    if usage == StaticLibUse::LooseCoff && is_native_archive_path(path) {
+        // The members rustc unpacks into the rlib carry the paths `cc` wrote
+        // for the objects beside the archive: in the `//` table, each
+        // object's `S_OBJNAME` and what derives from them. Mapping the
+        // archive's own directory out of those, as a linking unit does, lets a
+        // checkout with another build directory of the same length restore
+        // this rlib. The restored rlib keeps the storing checkout's object
+        // paths in those member names and debug records; nothing else in it
+        // differs, and every other byte of the library stays keyed.
+        let file_name = path
+            .file_name()
+            .context("missing archive filename")?
+            .as_encoded_bytes();
+        let portable = path.parent().and_then(|dir| {
+            crate::native_archive::portable_coff_archive_digest(
+                &bytes,
+                dir.as_os_str().as_encoded_bytes(),
+            )
+        });
+        let (domain, prefix, digest) = match portable {
+            Some(digest) => (b"coff-rlib-members.v2".as_slice(), "coff-rlib-v2", digest),
+            None => match crate::native_archive::loose_coff_digest(&bytes) {
+                Some(digest) => (b"coff-rlib-members.v1".as_slice(), "coff-rlib-v1", digest),
+                None => return Ok(raw),
+            },
+        };
         let mut hasher = blake3::Hasher::new();
-        fold_field(
-            &mut hasher,
-            b"coff-rlib-members.v1",
-            path.file_name()
-                .context("missing archive filename")?
-                .as_encoded_bytes(),
-        );
+        fold_field(&mut hasher, domain, file_name);
         hasher.update(digest.as_bytes());
-        return Ok(format!(
-            "{raw}\0coff-rlib-v1:{}",
-            hasher.finalize().to_hex()
-        ));
+        return Ok(format!("{raw}\0{prefix}:{}", hasher.finalize().to_hex()));
     }
     Ok(raw)
 }
@@ -12754,8 +12778,8 @@ fn windows_link_identity_with_argument_files(
 /// Generic codegen hashing sorts by option name. LINK options can override
 /// earlier options across link-arg/link-args carriers, so retain that order too.
 ///
-/// A compiled resource named alone ([`is_keyed_windows_resource`]) folds as
-/// [`WINDOWS_RESOURCE_ARGUMENT`]: its bytes and place are in the identity.
+/// A compiled resource or a manifest named alone ([`keyed_windows_link_input`])
+/// folds as its constant: its bytes and place are in the identity.
 fn fold_windows_link_argument_order<H: KeyFold>(hasher: &mut H, args: &RustcArgs) {
     for (index, (carrier, value)) in args
         .codegen_opts
@@ -12770,10 +12794,9 @@ fn fold_windows_link_argument_order<H: KeyFold>(hasher: &mut H, args: &RustcArgs
             Some(library) => ("defaultlib", library.canonical_name()),
             None => {
                 let value = value.as_deref().unwrap_or("");
-                if is_keyed_windows_resource(carrier, value) {
-                    (carrier.as_str(), WINDOWS_RESOURCE_ARGUMENT)
-                } else {
-                    (carrier.as_str(), value)
+                match keyed_windows_link_input(carrier, value) {
+                    Some(constant) => (carrier.as_str(), constant),
+                    None => (carrier.as_str(), value),
                 }
             }
         };
@@ -12789,6 +12812,60 @@ fn fold_windows_link_argument_order<H: KeyFold>(hasher: &mut H, args: &RustcArgs
 
 /// What a native MSVC link keys in place of a compiled resource's path.
 const WINDOWS_RESOURCE_ARGUMENT: &str = "kache-windows-resource";
+
+/// What a native MSVC link keys in place of a `/MANIFESTINPUT` file's path.
+const WINDOWS_MANIFEST_ARGUMENT: &str = "kache-windows-manifest-input";
+
+/// The text a `-C link-arg` value folds as in the generic codegen fields.
+///
+/// A value that names one Windows link input alone
+/// ([`keyed_windows_link_input`]) folds as that input's constant in two
+/// cases. On a native MSVC `link` the identity keys the file's bytes and its
+/// place among the link arguments, so its path adds nothing but the
+/// directory it sits in. On a compile that runs no linker (an rlib, a
+/// staticlib, a metadata-only check) rustc reads no link argument at all, so
+/// nothing of the file can reach the output. Cargo hands a build script's
+/// unsuffixed `cargo:rustc-link-arg` to every unit of the package, the
+/// library included, and the only way to reach a library's own unit-test
+/// binary is that unsuffixed form: a test binary that must embed an
+/// application manifest (`/MANIFESTINPUT:<package dir>/app.xml`) otherwise
+/// keyed the package's rlib, and the test, by the checkout's directory.
+/// Every other value folds as spelled.
+fn codegen_link_argument<'a>(
+    key: &str,
+    value: &'a str,
+    native_windows_msvc: bool,
+    links: bool,
+) -> &'a str {
+    match keyed_windows_link_input(key, value) {
+        Some(constant) if native_windows_msvc || !links => constant,
+        _ => value,
+    }
+}
+
+/// The constant a `-C link-arg` value folds as when it is one Windows link
+/// input named alone by absolute path: a compiled resource
+/// ([`is_keyed_windows_resource`]) or `/MANIFESTINPUT:<file>`, the manifest
+/// LINK merges into the one it embeds. A native MSVC link keys either by its
+/// bytes and place in the identity ([`windows_link_identity_with_argument_files`]).
+fn keyed_windows_link_input(key: &str, value: &str) -> Option<&'static str> {
+    if is_keyed_windows_resource(key, value) {
+        return Some(WINDOWS_RESOURCE_ARGUMENT);
+    }
+    // One `link-arg` is one LINK argument, so one manifest input and no
+    // default library is the whole value.
+    (key == "link-arg"
+        && matches!(
+            crate::native_link_key::windows_link_argument_input_files(key, value),
+            Some(crate::native_link_key::WindowsLinkArgumentInputs { files, default_libraries })
+                if default_libraries.is_empty()
+                    && matches!(
+                        files.as_slice(),
+                        [crate::native_link_key::WindowsLinkInput::Manifest(_)]
+                    )
+        ))
+    .then_some(WINDOWS_MANIFEST_ARGUMENT)
+}
 
 /// Whether a `-C link-arg` value is one compiled resource (`.res`) named by
 /// absolute path and nothing else. A native MSVC link keys that file by its

@@ -2170,6 +2170,125 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     );
 }
 
+/// A manifest a build script hands every unit as `/MANIFESTINPUT:<package
+/// dir>/app.xml` keys a native MSVC link by its bytes and place, not by the
+/// checkout it sits in, so another worktree's link of the same bytes shares
+/// the key.
+#[test]
+fn windows_manifest_input_keys_by_bytes_not_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let arg = |name: &str| {
+        if cfg!(windows) {
+            dir.path().join(name).join("app.xml")
+        } else {
+            PathBuf::from(format!("C:/{name}/app.xml"))
+        }
+    };
+    let invocation = client_invocation(dir.path(), &[]);
+    let file_hasher = FileHasher::new_for(&invocation);
+    let (first_arg, moved_arg) = (arg("checkout-a"), arg("checkout-b"));
+    let (first, moved) = (
+        file_hasher.resolve_path(&first_arg).unwrap(),
+        file_hasher.resolve_path(&moved_arg).unwrap(),
+    );
+    for (path, description) in [(&first, "app"), (&moved, "app")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, windows_test_manifest(description)).unwrap();
+    }
+    let key = |manifest: &Path| -> Result<String> {
+        let argv = vec![
+            "rustc".into(),
+            "--crate-type=bin".into(),
+            "-Clink-arg=/MANIFEST:EMBED".into(),
+            format!("-Clink-arg=/MANIFESTINPUT:{}", manifest.display()),
+        ];
+        let args = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        fold_native_windows_msvc_identity_for(
+            &mut hasher,
+            &args,
+            WINDOWS_RUSTC_VERSION,
+            true,
+            &file_hasher,
+            |_, architecture, _, search_dirs| {
+                assert_eq!(
+                    search_dirs.files,
+                    [WindowsLinkInput::Manifest(manifest.to_path_buf())]
+                );
+                Ok(crate::native_link_key::WindowsMsvcIdentity {
+                    linker: "LINK 14".into(),
+                    compiler: "cl".into(),
+                    toolset: "14".into(),
+                    sdk: "10".into(),
+                    ucrt: "10".into(),
+                    architecture: architecture.into(),
+                    wrapper: None,
+                    manifest_tool: Some((PathBuf::from("mt.exe"), "mt 10".into())),
+                    libraries: BTreeMap::new(),
+                })
+            },
+            &invocation,
+        )?;
+        Ok(hasher.finalize().to_hex().to_string())
+    };
+    let original = key(&first_arg).unwrap();
+    assert_eq!(
+        key(&moved_arg).unwrap(),
+        original,
+        "the same manifest in another checkout keys alike"
+    );
+    std::fs::write(&moved, windows_test_manifest("edited")).unwrap();
+    assert_ne!(
+        key(&moved_arg).unwrap(),
+        original,
+        "the moved manifest's bytes still reach the key"
+    );
+}
+
+/// The generic codegen fields fold a Windows link input named alone as its
+/// constant where its path is never read for the output: a native MSVC link
+/// keys its bytes instead, and a compile that runs no linker reads no link
+/// argument. Everything else keeps its spelling.
+#[test]
+fn codegen_link_argument_folds_inputs_only_where_their_path_is_unread() {
+    let manifest = r"/MANIFESTINPUT:C:\w\a\apps\console\app.xml";
+    let moved = r"-manifestinput:C:\w\b\apps\console\app.xml";
+    let resource = r"C:\w\target\debug\build\app-1\out\resource.res";
+    for (native_windows_msvc, links) in [(true, true), (false, false)] {
+        for value in [manifest, moved] {
+            assert_eq!(
+                codegen_link_argument("link-arg", value, native_windows_msvc, links),
+                WINDOWS_MANIFEST_ARGUMENT,
+                "{value} msvc={native_windows_msvc} links={links}"
+            );
+        }
+        assert_eq!(
+            codegen_link_argument("link-arg", resource, native_windows_msvc, links),
+            WINDOWS_RESOURCE_ARGUMENT
+        );
+    }
+    // Another linker, or a link kache does not model, keeps the path.
+    for value in [manifest, resource] {
+        assert_eq!(codegen_link_argument("link-arg", value, false, true), value);
+    }
+    for (key, value) in [
+        ("link-arg", "/MANIFESTINPUT:app.xml"),
+        ("link-arg", "/MANIFEST:EMBED"),
+        ("link-args", manifest),
+        ("link-arg", r"/DEF:C:\w\exports.def"),
+        ("link-arg", r"C:\w\extra.obj"),
+        ("profile-use", r"C:\w\app.profdata"),
+    ] {
+        for (native_windows_msvc, links) in [(true, true), (false, false)] {
+            assert_eq!(
+                codegen_link_argument(key, value, native_windows_msvc, links),
+                value,
+                "{key}={value}"
+            );
+        }
+    }
+}
+
 #[test]
 fn windows_resource_hash_rejects_truncated_headers_and_renamed_containers() {
     let dir = tempfile::tempdir().unwrap();
@@ -11087,8 +11206,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v8\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v9_key = FileFingerprint {
         path: format!("static-ar-v9\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v10\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -11115,6 +11238,9 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v8_key, "legacy-path-bound-coff-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v9_key, "legacy-path-bound-import-library-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("gnu-ar-v2:"));
@@ -11126,6 +11252,7 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
     assert_ne!(computed, "legacy-path-bound-coff-sentinel");
+    assert_ne!(computed, "legacy-path-bound-import-library-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -11241,6 +11368,41 @@ fn a_linked_msvc_library_keys_by_content_across_build_directories() {
         assert!(!copied.starts_with("coff-dir-v1:"), "{usage:?}: {copied}");
         assert_ne!(copied, hash(&right, usage), "{usage:?}");
     }
+}
+
+/// An rlib that unpacks an MSVC library `cc` built in another build directory
+/// gets the same loose variant: the archive's own directory is mapped out of
+/// its member and object names. Its raw variant still keys the exact bytes,
+/// and a change to the code changes both.
+#[test]
+fn an_unpacked_msvc_library_keys_its_loose_variant_across_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |tree: &str, code: &[u8]| {
+        let out = dir.path().join(tree).join("debug/build/blake3/cf1e/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = out.join("blake3_avx512_assembly.lib");
+        let archive =
+            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
+        std::fs::write(&lib, archive).unwrap();
+        lib
+    };
+    let left = write("build-a", b"\x48\x31\xc0\xc3");
+    let right = write("build-b", b"\x48\x31\xc0\xc3");
+    let changed = write("build-c", b"\x48\x31\xc0\x90");
+    let split = |p: &Path| {
+        let digest = fh.hash_static_lib_for(p, StaticLibUse::LooseCoff).unwrap();
+        let (raw, loose) = digest.split_once('\0').expect("a loose variant");
+        (raw.to_owned(), loose.to_owned())
+    };
+    let (left_raw, left_loose) = split(&left);
+    let (right_raw, right_loose) = split(&right);
+    let (changed_raw, changed_loose) = split(&changed);
+    assert!(left_loose.starts_with("coff-rlib-v2:"), "{left_loose}");
+    assert_eq!(left_loose, right_loose);
+    assert_ne!(left_raw, right_raw);
+    assert_ne!(left_loose, changed_loose);
+    assert_ne!(left_raw, changed_raw);
 }
 
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
@@ -11419,7 +11581,7 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
         ("static-ar-v8-bundled", &bundled),
-        ("static-ar-v9", &linked),
+        ("static-ar-v10", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -11447,7 +11609,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v9\0{}", fingerprint.path),
+            path: format!("static-ar-v10\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);
@@ -22900,10 +23062,17 @@ mod build_script_target_paths {
                 "-Zpacked-bundled-libs",
                 "-lstatic=foo",
             ],
-            vec!["--target=x86_64-pc-windows-msvc"],
             vec!["--target=x86_64-unknown-linux-gnu", "-lstatic=foo"],
         ] {
             assert!(make_key(&flags).1.loose_coff_key.is_none(), "{flags:?}");
+        }
+        // Nothing bundled: the scanned archives still key portably, so an rlib
+        // whose audit finds no native member can be stored under it.
+        for flags in [
+            vec!["--target=x86_64-pc-windows-msvc"],
+            vec!["--target=x86_64-pc-windows-msvc", "-lstatic:-bundle=foo"],
+        ] {
+            assert!(make_key(&flags).1.loose_coff_key.is_some(), "{flags:?}");
         }
         let changed = crate::native_archive::indexed_coff_archive_for_tests(b"modified");
         for p in [&path, &alias] {
