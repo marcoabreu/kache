@@ -60,7 +60,9 @@ registry package version that no tracked checkout's `Cargo.lock` lists, such
 as the old version of a dependency you updated. Every checkout Kache has seen
 a build in, or found through Git, counts, so a branch kept in its own worktree
 keeps its versions. Then it evicts stale, rarely hit entries that free the
-most space. Below the budget nothing is evicted, and entries stored by an
+most space. An entry stored or hit in the last two hours goes only after
+every older one, however large it is, so a build output another checkout is
+about to ask for survives the sweep. Below the budget nothing is evicted, and entries stored by an
 earlier release, imported from a remote, or built from path and git packages
 are ranked as before. If a tracked checkout's lockfile cannot be read, no
 version counts as outdated.
