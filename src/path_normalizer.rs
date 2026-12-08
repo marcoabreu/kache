@@ -643,7 +643,7 @@ impl PathNormalizer {
         let input = path.as_os_str().to_str()?;
         let winner = self.source_rule_for_path(path)?;
         depinfo_sentinel_for_source(&winner.source_sentinel)?;
-        let remainder = input.strip_prefix(&winner.prefix)?;
+        let remainder = strip_source_prefix(input, &winner.prefix)?;
         let remainder = remainder
             .strip_prefix('/')
             .or_else(|| remainder.strip_prefix('\\'))
@@ -662,7 +662,7 @@ impl PathNormalizer {
             .iter()
             .filter(|rule| !rule.prefix.is_empty())
             .filter_map(|rule| {
-                input.strip_prefix(&rule.prefix)?;
+                strip_source_prefix(input, &rule.prefix)?;
                 if !configured_prefix_boundaries_match(input, 0, rule.prefix.len(), &rule.prefix) {
                     return None;
                 }
@@ -1366,6 +1366,33 @@ fn leak_window(value: &str, idx: usize, prefix_len: usize) -> &str {
         .find(|&offset| offset >= raw_end)
         .expect("the string length always bounds the requested window");
     &value[start..end]
+}
+
+/// The rest of `input` after the root `prefix` names, or `None` when it
+/// names another root.
+///
+/// A Windows root matches whatever mix of `\` and `/` the input spells it
+/// with. Cargo joins a configured `build.build-dir` spelt with `/`
+/// (`{workspace-root}/target/xtask/build`) to its own `\`-separated layout,
+/// and a source a build script generates under `OUT_DIR` reaches dep-info in
+/// that mixed spelling, while the rule holds the root's all-`\` and all-`/`
+/// forms. Without this the source keyed by its absolute path, so the crate
+/// (serde_core's `private.rs`) missed in every checkout. rustc's own
+/// `--remap-path-prefix` compares path components, so it already maps such a
+/// spelling. The rest keeps its bytes.
+fn strip_source_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = input.strip_prefix(prefix) {
+        return Some(rest);
+    }
+    if !is_windows_absolute_path(prefix) {
+        return None;
+    }
+    let head = input.get(..prefix.len())?;
+    let separator = |byte: u8| byte == b'/' || byte == b'\\';
+    head.bytes()
+        .zip(prefix.bytes())
+        .all(|(a, b)| a == b || (separator(a) && separator(b)))
+        .then(|| &input[prefix.len()..])
 }
 
 /// Back-compat shim retained for `PathNormalizer::normalize` callers.
@@ -3433,6 +3460,42 @@ mod tests {
             assert_eq!(roots[0].depinfo_sentinel, "__kache_profile__/");
         }
         assert_eq!(identities[0], identities[1]);
+    }
+
+    // Cargo joins a build dir configured with `/` to its own `\` layout, so
+    // a generated source reaches dep-info with both separators in its root.
+    // Two checkouts with that spelling must key it alike.
+    #[test]
+    fn a_windows_root_spelt_with_mixed_separators_keys_by_its_rest() {
+        let identity = |checkout: &str| {
+            let profile = format!(r"X:\{checkout}\target\xtask\build\debug");
+            let normalizer = pn_with_rules(vec![
+                (profile.as_str(), PROFILE_SENTINEL),
+                (&profile.replace('\\', "/"), PROFILE_SENTINEL),
+            ]);
+            let source = format!(
+                r"X:\{checkout}/target/xtask/build\debug\build\serde_core/865fb16cc5743521\out/private.rs"
+            );
+            normalizer.source_path_identity(Path::new(&source))
+        };
+        let a = identity("runs\\a").expect("a mixed spelling of the root is still the root");
+        assert_eq!(
+            a,
+            br"<PROFILE>/build\serde_core/865fb16cc5743521\out/private.rs".to_vec()
+        );
+        assert_eq!(identity("runs\\b"), Some(a));
+        // Another root is not the rule's, however it is spelt.
+        let normalizer = pn_with_rules(vec![(r"X:\a\target", PROFILE_SENTINEL)]);
+        assert_eq!(
+            normalizer.source_path_identity(Path::new(r"X:\b/target\private.rs")),
+            None
+        );
+        // A Unix root keeps byte-literal matching.
+        let normalizer = pn_with_rules(vec![("/w/target", PROFILE_SENTINEL)]);
+        assert_eq!(
+            normalizer.source_path_identity(Path::new(r"\w\target/private.rs")),
+            None
+        );
     }
 
     #[test]
