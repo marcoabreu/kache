@@ -11906,6 +11906,42 @@ fn apple_dynamic_scan_ignores_non_library_entries() {
 }
 
 #[test]
+fn apple_library_search_keys_bundles_without_an_install_name() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let dirs = [tree.out.clone(), tree.elsewhere.clone()];
+    let fold = || fold_inputs(&argv, &dirs, &[], &context).unwrap().0;
+    let library = tree.elsewhere.join("libfoo.dylib");
+    std::fs::write(
+        &library,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let only_dylib = fold();
+
+    let bundle = tree.out.join("libfoo.dylib");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    header[12..16].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&bundle, header).unwrap();
+    let (with_bundle, log) = with_key_trace(fold);
+    assert_ne!(only_dylib, with_bundle, "a bundle can shadow a later dylib");
+    assert!(
+        log.contains("[key:mylib] apple_bundle:0/libfoo.dylib"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &bundle,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    assert_ne!(with_bundle, fold(), "a dylib can provide an install name");
+}
+
+#[test]
 fn apple_dynamic_scan_preserves_system_and_nonlinking_units() {
     let tree = native_tree();
     let normalizer = PathNormalizer::empty();
@@ -25098,4 +25134,38 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
         key.loose_coff.unwrap().finalize(),
         blake3::hash(b"firstloose-1bothloose-2trailer")
     );
+}
+
+/// One closure can name a file as `src\decode\x.rs` (a module) and as
+/// `src\decode/x.rs` (`include_str!("decode/x.rs")`) on Windows. Both are
+/// one entry of the recent-hash map, so the scan of either must accept its
+/// stamp. A doubled separator is the same case on Unix.
+#[test]
+fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("decode")).unwrap();
+    let module = dir.path().join("decode").join("x.rs");
+    std::fs::write(&module, r#"include!(concat!(env!("OUT_DIR"), "/g.rs"));"#).unwrap();
+    let spelling = if cfg!(windows) {
+        "decode/x.rs"
+    } else {
+        "decode//x.rs"
+    };
+    let included = dir.path().join(spelling);
+    assert_eq!(included, module);
+    assert_ne!(included.as_os_str(), module.as_os_str());
+    let hasher = FileHasher::new();
+    hasher.hash(&included).unwrap();
+    hasher.hash(&module).unwrap();
+    for path in [&included, &module] {
+        assert_eq!(
+            hasher.env_dep_use(path, "OUT_DIR").unwrap(),
+            SourceEnvDepUse::IncludeLocator
+        );
+    }
+    // A changed file is still refused under either spelling.
+    std::fs::write(&module, "pub const CHANGED: u32 = 1;").unwrap();
+    for path in [&included, &module] {
+        assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
+    }
 }
