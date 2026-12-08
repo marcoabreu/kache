@@ -7142,7 +7142,8 @@ fn pre_key_adaptive_lane(
     reason: &'static str,
     key_record: KeyEventRecord,
 ) -> Result<i32> {
-    let store = args.is_primary
+    let store = args
+        .is_primary
         .then(|| {
             open_primary_and_fallback_for(
                 config,

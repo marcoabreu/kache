@@ -29,12 +29,7 @@ struct Fixture<'a> {
 }
 
 impl Fixture<'_> {
-    fn new<'a>(
-        root: &Path,
-        cache: &'a Path,
-        package: &'static str,
-        deferred: bool,
-    ) -> Fixture<'a> {
+    fn new<'a>(root: &Path, cache: &'a Path, package: &'static str, deferred: bool) -> Fixture<'a> {
         let project = root.join(package);
         fs::create_dir_all(project.join("src")).unwrap();
         fs::write(

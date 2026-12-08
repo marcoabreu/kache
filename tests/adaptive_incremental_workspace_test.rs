@@ -537,7 +537,10 @@ fn a_save_while_a_library_with_policy_state_compiles_is_not_stored() {
     assert_eq!(printed, "2", "rustc read the saved source");
     // The save landed during the seed's compile: its store is refused.
     assert_eq!(lib_event["result"], "skipped", "event: {lib_event:#}");
-    assert_eq!(lib_event["skip_reason"], "inputs-changed", "event: {lib_event:#}");
+    assert_eq!(
+        lib_event["skip_reason"], "inputs-changed",
+        "event: {lib_event:#}"
+    );
     assert_eq!(lib_event["compiler_runs"], 1, "event: {lib_event:#}");
     assert_eq!(lib_event["dep_info_runs"], 0, "event: {lib_event:#}");
 
