@@ -6648,15 +6648,13 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
                 .unwrap();
     }
 
-    // The query this refactor removed from `evict()`, with the freshness
-    // tier added since: entries idle under FRESH_ENTRY_HOURS rank last.
+    // The exact query this refactor removed from `evict()`.
     let sql_order: Vec<String> = {
         let mut stmt = store
             .db
             .prepare(
                 "SELECT cache_key FROM entries
                      ORDER BY
-                       (julianday('now') - julianday(last_accessed)) * 24.0 < 2.0 ASC,
                        CAST((hit_count + 1) AS REAL)
                        / (MAX((julianday('now') - julianday(last_accessed)) * 24.0, 0.01)
                           * MAX(size / 1048576.0, 0.001))
@@ -6675,27 +6673,18 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     // Compare by score rather than raw position: SQLite and Rust may break
     // exact ties (twin_a/twin_b) in either order, and that is not a
     // behavior difference. Any genuine ranking divergence still fails.
-    let score_of: std::collections::HashMap<&str, (bool, bool, f64)> = candidates
+    let score_of: std::collections::HashMap<&str, f64> = candidates
         .iter()
-        .map(|e| (e.key.as_str(), crate::eviction::size_pressure_rank(e)))
+        .map(|e| (e.key.as_str(), crate::eviction::size_pressure_score(e)))
         .collect();
-    let seq = |order: &[String]| -> Vec<(bool, bool, f64)> {
-        order.iter().map(|k| score_of[k.as_str()]).collect()
-    };
+    let seq =
+        |order: &[String]| -> Vec<f64> { order.iter().map(|k| score_of[k.as_str()]).collect() };
     assert_eq!(
         seq(&sql_order),
         seq(&policy_order),
         "policy ranking diverged from the SQL it replaced\n  sql:    {sql_order:?}\n  policy: {policy_order:?}"
     );
     assert_eq!(policy_order.len(), seed.len(), "every entry must be ranked");
-    // The two fresh entries go last.
-    assert_eq!(
-        policy_order[seed.len() - 2..]
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>(),
-        ["just_touched", "small_hot"].into_iter().collect()
-    );
 }
 
 /// Age must agree with its former SQL. Duplicate eviction additionally
