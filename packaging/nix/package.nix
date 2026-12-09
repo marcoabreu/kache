@@ -2,7 +2,6 @@
   lib,
   rustPlatform,
   cacert,
-  coreutils,
   pkg-config,
   sqlite,
   stdenv,
@@ -70,6 +69,7 @@ rustPlatform.buildRustPackage {
     # Compiler handoff requires an unrestricted client. These fixtures run
     # in the regular macOS job; Nix's Seatbelt policy requires local execution.
     "--skip=daemon::execution::tests::disconnected_accepted_compiler_is_cancelled_and_reaped"
+    "--skip=daemon::execution::tests::draining_after_output_lets_the_compiler_finish"
     "--skip=daemon::execution::tests::draining_before_commit_releases_worker_without_starting_a_compiler"
     "--skip=daemon::execution::tests::execution_handoff_streams_two_compilers_without_serializing_or_mixing_clients"
     "--skip=daemon::execution::tests::execution_jobserver_descriptors_reach_only_the_compiler"
@@ -105,19 +105,18 @@ rustPlatform.buildRustPackage {
   # Shell fixtures use the build shell and its builtins.
   env.KACHE_TEST_SHELL = stdenv.shell;
 
-  # Process-liveness fixtures copy a native binary into the target directory.
-  env.KACHE_TEST_SLEEP = lib.getExe' coreutils "sleep";
-
   # Avoid bootstrapping loop: don't let kache wrap itself during build
   env.RUSTC_WRAPPER = "";
 
   postInstall = lib.optionalString stdenv.hostPlatform.isUnix ''
+    # Links kache_shims::farm::SHIM_NAMES; scripts/test-aur-install.py
+    # checks the list.
     mkdir -p $out/lib/kache
     for name in cc c++ gcc g++ clang clang++ cargo rustdoc; do
       ln -s $out/bin/kache $out/lib/kache/$name
     done
     # Marks the farm so another kache on PATH skips it (see
-    # compiler::shim::SHIM_DIR_MARKER).
+    # kache_shims::farm::MARKER).
     touch $out/lib/kache/.kache-shims
     ln -s lib/kache $out/shims
   '';

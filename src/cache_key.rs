@@ -1229,7 +1229,8 @@ pub const EXTERN_UNREADABLE: &str = "(sysroot)";
 
 /// Cap on entries digested for the tree guard. A crate directory past this is
 /// a build tree or a monorepo root, and the pre-pass stays cheaper than
-/// digesting it.
+/// digesting it. The workspace guard's default: a project whose workspace is
+/// larger can raise it ([`workspace_guard_max_entries`]).
 pub(crate) const CRATE_TREE_MAX_ENTRIES: usize = 20_000;
 
 /// A content digest of everything under the crate directory and its
@@ -3410,6 +3411,9 @@ pub(crate) struct WorkspaceRoots {
     /// Directory names the workspace guard leaves out at any depth
     /// ([`workspace_guard_excluded`]).
     pub(crate) guard_excluded: Vec<std::ffi::OsString>,
+    /// How many entries the workspace guard walks before it gives up
+    /// ([`workspace_guard_max_entries`]).
+    pub(crate) guard_max_entries: usize,
 }
 
 impl WorkspaceRoots {
@@ -3497,6 +3501,7 @@ fn workspace_roots_in(
         vendored_package: vendored_source(args, manifest_dir, current_dir)
             .then(|| manifest_dir.to_path_buf()),
         guard_excluded: workspace_guard_excluded(&root),
+        guard_max_entries: workspace_guard_max_entries(&root),
         root,
         target,
     })
@@ -3545,6 +3550,51 @@ fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
         return Vec::new();
     }
     names.into_iter().map(Into::into).collect()
+}
+
+/// The entry budget `[workspace] guard_max_entries` sets in the `.kache.toml`
+/// at the workspace root, or [`CRATE_TREE_MAX_ENTRIES`]. A workspace past
+/// the budget gets no guard, so each of its units runs the pre-pass. The
+/// guard's stat walk takes time in proportion to the tree, up to once per
+/// guarded unit (units that check at once share a walk), so a project
+/// raises the budget when that stays cheaper than the pre-pass of its
+/// crates. The budget is not part of the digest: a tree within both
+/// budgets digests the same under either.
+///
+/// [`CRATE_TREE_MAX_ENTRIES`] when the setting is missing or is not a
+/// positive whole number.
+fn workspace_guard_max_entries(root: &Path) -> usize {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Envelope {
+        workspace: Option<Section>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Section {
+        guard_max_entries: Option<toml::Value>,
+    }
+    let Some(value) = std::fs::read_to_string(root.join(".kache.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Envelope>(&text).ok())
+        .and_then(|envelope| envelope.workspace?.guard_max_entries)
+    else {
+        return CRATE_TREE_MAX_ENTRIES;
+    };
+    match value
+        .as_integer()
+        .and_then(|entries| usize::try_from(entries).ok())
+        .filter(|&entries| entries > 0)
+    {
+        Some(entries) => entries,
+        None => {
+            tracing::warn!(
+                "ignoring [workspace] guard_max_entries in {}: it must be a positive whole number",
+                root.join(".kache.toml").display()
+            );
+            CRATE_TREE_MAX_ENTRIES
+        }
+    }
 }
 
 /// Rows of workspace and path units, filed under an identity with the
@@ -3627,7 +3677,7 @@ fn workspace_tree_digest(
             file_hasher,
         );
     }
-    workspace_tree_digest_within(workspace, file_hasher, CRATE_TREE_MAX_ENTRIES)
+    workspace_tree_digest_within(workspace, file_hasher, workspace.guard_max_entries)
 }
 
 /// Is `manifest_dir` a vendored package: a crate `cargo vendor` copied into
@@ -6639,11 +6689,18 @@ fn fold_apple_install_name<H: KeyFold>(
     index: usize,
     crate_name: &str,
 ) -> Result<()> {
-    let name = apple_install_name::read(path)?;
     let file = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-    let entry = format!("{index}/{file}={name}");
-    fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
-    tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    if let Some(name) = apple_install_name::read(path)? {
+        let entry = format!("{index}/{file}={name}");
+        fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    } else {
+        // ld64 can find a bundle before another dylib with the same name
+        // and reject the link. Key its presence so a hit cannot hide that.
+        let entry = format!("{index}/{file}");
+        fold_field(hasher, b"apple_bundle.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_bundle:{}", crate_name, entry);
+    }
     Ok(())
 }
 
@@ -10696,9 +10753,15 @@ impl<'db> FileHasher<'db> {
             Some(recent) => recent,
             None => self.hash_and_record(&path)?,
         };
-        if let Some(expected) = recent.fingerprint {
+        if let Some(mut expected) = recent.fingerprint {
             let current = FileFingerprint::from_path(&path)
                 .with_context(|| format!("revalidating {} before env-use scan", path.display()))?;
+            // The map compares paths by component, so one entry can serve two
+            // spellings of a file (`src\decode\x.rs` as a module and
+            // `src\decode/x.rs` from `include_str!` on Windows), and it keeps
+            // the spelling hashed last. Only the stamp says whether the file
+            // changed.
+            expected.path.clone_from(&current.path);
             if current != expected {
                 anyhow::bail!(
                     "source {} changed between content hashing and env-use scan",
