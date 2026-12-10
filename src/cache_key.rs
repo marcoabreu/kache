@@ -5755,6 +5755,11 @@ pub enum StaticLibUse {
     Rlib,
     /// Probe the member-wise digest of an unpacked MSVC archive.
     LooseCoff,
+    /// A metadata-only compile (`--emit=metadata`, a check) of a unit that
+    /// would otherwise bundle the archive. It neither bundles nor links it.
+    /// Hashed as [`Self::Bundled`], except that a recognized MSVC library
+    /// keys without the directory it was built in.
+    Metadata,
     /// The archive's path never reaches the output: rustc bundles it into its
     /// rlib (or staticlib) output, or ld64 strips it through the
     /// `-oso_prefix` kache injects. A later cached debug link names rlib
@@ -5765,6 +5770,11 @@ pub enum StaticLibUse {
     /// proc-macro). ld64 writes the archive's absolute path into the `N_OSO`
     /// entry of every DWARF-bearing member.
     Linked,
+    /// [`Self::Linked`] by a unit that also writes an rlib or staticlib
+    /// (`--crate-type lib --crate-type cdylib`, say), which copies the
+    /// archive's members into its output. Hashed as [`Self::Linked`], except
+    /// that an MSVC library stays bound to its path.
+    LinkedAndBundled,
 }
 
 impl StaticLibUse {
@@ -5773,13 +5783,17 @@ impl StaticLibUse {
     fn memo_namespace(self) -> &'static str {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
-            // v2: the loose digest maps the archive's directory out of
-            // the member paths (a v1 row would keep serving the old digest).
-            Self::LooseCoff => "static-ar-v2-loose-coff",
+            // v3: the loose digest reads the library by structure without
+            // its own directory (a v1 or v2 row would keep serving an older
+            // digest).
+            Self::LooseCoff => "static-ar-v3-loose-coff",
+            Self::Metadata => "static-ar-v1-metadata",
             Self::Bundled => "static-ar-v8-bundled",
-            // v10: import libraries and newline-ended name tables now get
-            // the portable COFF digest (a v9 row keeps their path-bound one).
-            Self::Linked => "static-ar-v10",
+            // v11: an MSVC library is read by structure without its own
+            // directory, import libraries and newline-ended name tables
+            // included (a v9 or v10 row would keep serving an older digest).
+            Self::Linked => "static-ar-v11",
+            Self::LinkedAndBundled => "static-ar-v9-linked-bundled",
         }
     }
 }
@@ -5825,16 +5839,26 @@ fn oso_archive_use(
     }
 }
 
-/// How this invocation uses `archive`. A unit that does not link bundles it.
-/// A link keeps the archive's path in its debug map unless the `-oso_prefix`
-/// kache injects (`oso_root`, from
-/// [`crate::compiler::rustc::oso_prefix_root_for_key`]) strips it.
+/// How this invocation uses `archive`. A unit that does not link bundles it,
+/// or only names it when it emits no linked output. A link keeps the
+/// archive's path in its debug map unless the `-oso_prefix` kache injects
+/// (`oso_root`, from [`crate::compiler::rustc::oso_prefix_root_for_key`])
+/// strips it.
 fn linked_archive_use(args: &RustcArgs, archive: &Path, oso_root: Option<&Path>) -> StaticLibUse {
     if !args.is_test && args.emits_rlib() && !args.links_native_closure() {
         StaticLibUse::Rlib
     } else if !args.is_executable_output() || oso_root.is_some_and(|root| archive.starts_with(root))
     {
-        StaticLibUse::Bundled
+        if args.emits_link() {
+            StaticLibUse::Bundled
+        } else {
+            StaticLibUse::Metadata
+        }
+    } else if !args.is_test
+        && (args.emits_rlib()
+            || (args.emits_link() && args.has_crate_type(|kind| kind == "staticlib")))
+    {
+        StaticLibUse::LinkedAndBundled
     } else {
         StaticLibUse::Linked
     }
@@ -6473,12 +6497,11 @@ fn native_scan_dirs(
 /// The scan keys a linked output to every archive its scanned `-L` dirs
 /// hold, so an archive a build script rebuilds with different bytes each run
 /// (a build date, say) re-keys every linked unit downstream, as its output
-/// changes too. A recognized MSVC library keys by its content with its own
-/// directory mapped out of its member and object names. An archive whose
-/// members no portable digest admits (wasm objects, LTO bitcode, a COFF
-/// library without linker indexes) keys with its path, so a linked output
-/// that finds one in a build-tree dir hits only in the checkout that stored
-/// it.
+/// changes too. A recognized MSVC library keys by its content without the
+/// directory it was built in. An archive whose members no portable digest
+/// admits (wasm objects, LTO bitcode, a COFF library without linker indexes)
+/// keys with its path, so a linked output that finds one in a build-tree dir
+/// hits only in the checkout that stored it.
 ///
 /// Not keyed: a library a dependency's metadata names and the linker finds
 /// only in its default dirs, which no argv of this unit shows, and the
@@ -7866,15 +7889,16 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 /// Compute a linked `static=` archive's cache-key digest. A proven GNU/BSD
 /// archive gets the structural member-identity hash, unless the invocation
 /// links an archive with DWARF-bearing Mach-O members itself. A recognized
-/// MSVC archive that a linking unit links itself gets
-/// [`crate::native_archive::portable_coff_archive_digest`], with the
-/// archive's own directory mapped out of its member and object names. The fallback
-/// hashes the raw bytes and filename for a regular archive bundled by an
-/// rlib-only compile; a [`StaticLibUse::LooseCoff`] archive adds a variant
-/// with the same directory mapping, which the rlib may be stored under once
-/// the store proves it unpacked the archive's members. Other uses retain the lexical absolute path because
-/// linkers can expose `archive-path(member)`. Thin archives have external
-/// members and are uncacheable.
+/// MSVC library that a unit links without copying it into an rlib or
+/// staticlib, or only names in a metadata-only compile, gets
+/// [`crate::native_archive::portable_coff_archive_digest`], which leaves out
+/// the directory it was built in. The fallback hashes the raw bytes and
+/// filename for a regular archive bundled by an rlib-only compile; a
+/// [`StaticLibUse::LooseCoff`] archive adds a variant with the same
+/// directory-free digest, which the rlib may be stored under once the store
+/// proves it unpacked the archive's members. Other uses retain the lexical
+/// absolute path because linkers can expose `archive-path(member)`. Thin
+/// archives have external members and are uncacheable.
 fn compute_static_lib_hash_for(
     path: &Path,
     usage: StaticLibUse,
@@ -7893,18 +7917,19 @@ fn compute_static_lib_hash_for(
         );
     }
     if let Some(identity) = crate::native_archive::portable_static_archive_identity(&bytes)
-        && !(usage == StaticLibUse::Linked && identity.macho_dwarf_members)
+        && !(matches!(usage, StaticLibUse::Linked | StaticLibUse::LinkedAndBundled)
+            && identity.macho_dwarf_members)
     {
         return Ok(identity.digest);
     }
 
-    // LINK reads the archive's members, not its path. The paths `cc` wrote
-    // into an MSVC library name the objects beside it, so the archive's own
-    // directory is mapped out of them and every other byte is keyed. An rlib
-    // or staticlib copies those members, paths included, into its output, so
-    // its primary key stays bound to them; an rlib that unpacks them gets the
-    // mapped digest only as its certified loose variant (below).
-    if usage == StaticLibUse::Linked
+    // LINK reads an MSVC library's members, not its path, and a metadata-only
+    // compile reads neither. `cc` writes the directory it built the objects
+    // in into them, so the digest leaves that directory out. An rlib or
+    // staticlib copies those members, paths included, into its output, so a
+    // unit that writes one stays bound to them; an rlib that unpacks them gets
+    // the directory-free digest only as its certified loose variant (below).
+    if matches!(usage, StaticLibUse::Linked | StaticLibUse::Metadata)
         && let Some(dir) = path.parent()
         && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
             &bytes,
@@ -7914,13 +7939,13 @@ fn compute_static_lib_hash_for(
         let mut hasher = blake3::Hasher::new();
         fold_field(
             &mut hasher,
-            b"coff-linked-members.v1",
+            b"coff-dir-free-members.v1",
             path.file_name()
                 .context("missing archive filename")?
                 .as_encoded_bytes(),
         );
         hasher.update(digest.as_bytes());
-        return Ok(format!("coff-dir-v1:{}", hasher.finalize().to_hex()));
+        return Ok(format!("coff-ar-v1:{}", hasher.finalize().to_hex()));
     }
 
     // The ordered search paths are already keyed. Preserve the basename too:
@@ -7951,10 +7976,9 @@ fn compute_static_lib_hash_for(
     if usage == StaticLibUse::LooseCoff && is_native_archive_path(path) {
         // The members rustc unpacks into the rlib carry the paths `cc` wrote
         // for the objects beside the archive: in the `//` table, each
-        // object's `S_OBJNAME` and what derives from them. Mapping the
+        // object's `S_OBJNAME` and what derives from them. Leaving the
         // archive's own directory out of those, as a linking unit does, lets a
-        // checkout with another build directory of the same length restore
-        // this rlib. The restored rlib keeps the storing checkout's object
+        // checkout with another build directory restore this rlib. The restored rlib keeps the storing checkout's object
         // paths in those member names and debug records; nothing else in it
         // differs, and every other byte of the library stays keyed.
         let file_name = path
@@ -7968,7 +7992,7 @@ fn compute_static_lib_hash_for(
             )
         });
         let (domain, prefix, digest) = match portable {
-            Some(digest) => (b"coff-rlib-members.v2".as_slice(), "coff-rlib-v2", digest),
+            Some(digest) => (b"coff-rlib-members.v3".as_slice(), "coff-rlib-v3", digest),
             None => match crate::native_archive::loose_coff_digest(&bytes) {
                 Some(digest) => (b"coff-rlib-members.v1".as_slice(), "coff-rlib-v1", digest),
                 None => return Ok(raw),
@@ -11125,11 +11149,10 @@ impl<'db> FileHasher<'db> {
         // DWARF-bearing Mach-O members, and v6 predates accepting the blank
         // `//` header GNU `ar` writes (a v5 or v6 row would keep serving the
         // path-bound digest of an unchanged archive). v7 predates accepting
-        // ELF members in BSD archives. A linked use moved to v9 when it
-        // started keying an MSVC library by its content (a v8 row would keep
-        // serving its path-bound digest). None may be served
-        // after the final archive hardening. Bundled and linked uses get
-        // separate rows because a DWARF archive hashes differently for each.
+        // ELF members in BSD archives, v8 predates keying a linked MSVC
+        // library by its content. None may be served
+        // after the final archive hardening. Each use gets its own rows
+        // because one archive can hash differently for each.
         let key = FileFingerprint {
             path: format!("{}\0{}", usage.memo_namespace(), fingerprint.path),
             size: fingerprint.size,
