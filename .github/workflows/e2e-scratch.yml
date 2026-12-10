@@ -1,0 +1,77 @@
+# Scratch end-to-end run for fix/dylib-extern-stable-key: kache built from
+# upstream main and from the PR, each with a private store, on a workspace of
+# a proc macro `pm` (build-override debug = true, on kache's incremental path
+# through KACHE_INCREMENTAL_CRATES, CARGO_INCREMENTAL=1) and a crate `user` that uses it; build,
+# touch pm/src/lib.rs, build, twice. Lives only on a fork scratch branch;
+# never part of the PR. Tests the scratch commit's parent.
+name: e2e (scratch)
+on:
+  push:
+    branches: ["scratch/e2e-dylib-extern-stable-key"]
+env:
+  CARGO_TERM_COLOR: never
+  RUSTC_WRAPPER: ""
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - name: install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install 1.100.0 --profile minimal && rustc --version && rustc -vV | grep host
+      - name: e2e
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; exe=.exe; T=$(cygpath -m "$RUNNER_TEMP")/e2e; else PY=python3; exe=; T=$RUNNER_TEMP/e2e; fi
+          for V in pr main; do
+            [ "$V" = main ] && git checkout -q --detach HEAD~1^2
+            git log --oneline -1
+            cargo build -q -p kache --bin kache --bin kache-engine
+            mkdir -p "$T/bin-$V"
+            cp "target/debug/kache$exe" "target/debug/kache-engine$exe" "$T/bin-$V/"
+          done
+          for V in main pr; do
+            D=$T/$V
+            mkdir -p "$D/ws/pm/src" "$D/ws/user/src" "$D/store" "$D/libs"
+            printf '[workspace]\nmembers = ["pm", "user"]\nresolver = "2"\n\n[profile.dev.build-override]\ndebug = true\n' > "$D/ws/Cargo.toml"
+            printf '[package]\nname = "pm"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\nproc-macro = true\n' > "$D/ws/pm/Cargo.toml"
+            printf 'use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {\n    "42".parse().unwrap()\n}\n' > "$D/ws/pm/src/lib.rs"
+            printf '[package]\nname = "user"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\npm = { path = "../pm" }\n' > "$D/ws/user/Cargo.toml"
+            printf 'pub fn answer() -> u32 {\n    pm::answer!()\n}\n' > "$D/ws/user/src/lib.rs"
+            printf '[cache]\nlocal_store = "%s"\n' "$D/store" > "$D/kache.toml"
+            K=$T/bin-$V/kache$exe
+            export KACHE_CONFIG=$D/kache.toml KACHE_HOST_CONFIG= KACHE_CACHE_DIR=$D/store KACHE_RUNTIME_DIR=$D/store/run KACHE_LOCAL_ONLY=1 KACHE_INCREMENTAL_CRATES=pm CARGO_TARGET_DIR=$D/target CARGO_BUILD_BUILD_DIR=$D/build
+            echo "== kache $V: $("$K" --version)"
+            for n in 1 2 3; do
+              if [ "$n" != 1 ]; then sleep 1.5; touch "$D/ws/pm/src/lib.rs"; fi
+              (cd "$D/ws" && RUSTC_WRAPPER="$K" CARGO_INCREMENTAL=1 cargo build -v -p user) > "$D/build-$n.log" 2>&1 || { cat "$D/build-$n.log"; exit 1; }
+              grep -o -- '--crate-name pm .*' "$D/build-$n.log" | grep -o -E -- '-C (incremental|split-debuginfo|debuginfo)=[^ ]*' | sed 's/=.*incremental.*/=<dir>/' | tr '\n' ' ' || true; echo
+              lib=$(ls -t $(find "$D/target" "$D/build" -type f \( -name 'pm-*.dll' -o -name 'libpm-*.dylib' -o -name 'libpm-*.so' \)) | head -1)
+              test -n "$lib"
+              cp "$lib" "$D/libs/$n"
+              echo "build $n: pm library $(basename "$lib"), $(wc -c < "$lib") bytes"
+            done
+            for n in 2 3; do
+              echo "pm build $n vs $((n-1)): $(cmp -l "$D/libs/$((n-1))" "$D/libs/$n" 2>/dev/null | wc -l) differing bytes (sizes $(wc -c < "$D/libs/$((n-1))") / $(wc -c < "$D/libs/$n"))"
+            done
+            "$K" daemon stop >/dev/null 2>&1 || true
+            find "$D" -name events.jsonl
+            find "$D" -name events.jsonl | while read -r log; do
+              $PY -c 'import json,sys
+          for line in open(sys.argv[1]):
+              e = json.loads(line)
+              if e.get("crate_name") in ("user", "pm"):
+                  print(sys.argv[2], e.get("crate_name") + ":", e.get("result"), (e.get("cache_key") or "")[:16])' "$log" "$V"
+            done
+          done
