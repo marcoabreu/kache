@@ -1,0 +1,65 @@
+# Scratch run of `just check` on Linux for fix/config-layer-paths-cwd-independent,
+# plus a revert proof of the new watcher test. Lives only on a fork scratch
+# branch; never part of the PR. Both jobs test the scratch commit's parent.
+name: just check (scratch)
+on:
+  push:
+    branches: ["scratch/just-check-config-watch-host-path"]
+jobs:
+  just-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: versions
+        run: rustc --version && cargo --version && just --version && df -h . && nproc && git log --oneline -3
+      - name: new test alone
+        run: cargo test -p kache-config --lib -- --exact config::tests::the_watcher_reads_the_host_file_the_load_resolved
+      - name: just check
+        run: just check
+  revert-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: put the old watcher back
+        run: |
+          python3 - <<'EOF'
+          p = "crates/kache-config/src/config.rs"
+          s = open(p).read()
+          new = ("    config_file_provenance_with_host(provenance.path.clone(), provenance.host_path.clone())\n"
+                 "        .fingerprint\n"
+                 "        != provenance.fingerprint\n")
+          old = "    config_file_provenance_at(provenance.path.clone()).fingerprint != provenance.fingerprint\n"
+          assert s.count(new) == 1, s.count(new)
+          open(p, "w").write(s.replace(new, old))
+          EOF
+          git diff
+      - name: the new test fails against the old watcher
+        run: |
+          set +e
+          cargo test -p kache-config --lib -- --exact config::tests::the_watcher_reads_the_host_file_the_load_resolved 2>&1 | tee out.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F "a working directory with no host file must not read as a change" out.txt
