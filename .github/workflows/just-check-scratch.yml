@@ -1,0 +1,74 @@
+# Scratch run of `just check` on Linux for fix/windows-host-config-programdata,
+# plus the changed-line mutants CI would run. Lives only on a fork scratch
+# branch; never part of the PR. Both jobs test the scratch commit's parent.
+name: just check (scratch)
+on:
+  push:
+    branches: ["scratch/just-check-windows-host-config-programdata"]
+jobs:
+  just-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: versions
+        run: rustc --version && cargo --version && just --version && df -h . && nproc && git log --oneline -3
+      - name: new tests alone
+        run: cargo test -p kache-config --lib -- config::tests::the_default_host_file_is_the_platform_one config::tests::the_program_data_host_file_needs_an_absolute_program_data config::tests::the_legacy_windows_host_file_is_read_only_while_it_is_the_only_one
+      - name: just check
+        run: just check
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 3
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          install_args: rust
+          cache: false
+      - uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2.85.2
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      - name: plan (as CI's mutation-plan)
+        run: |
+          set -o pipefail
+          mkdir -p tmp/mutants
+          python3 scripts/mutation-diff.py HEAD^1 HEAD > tmp/mutants/pr.diff
+          cargo mutants --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --list
+          cargo mutants --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --list --json |
+            python3 -c 'import json,sys; p=sys.stdin.read(); print("changed-line mutants:", len(json.loads(p)) if p.strip() else 0)'
+      - name: mutate changed Rust behavior (as CI's mutation-diff, one shard)
+        run: |
+          ./scripts/with-test-resources.sh cargo mutants \
+            --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --exclude 'crates/kache-proofs/**' \
+            --in-place --baseline run --caught --timeout 450 --build-timeout 600 \
+            --output tmp/mutants/diff
+      - name: print missed and caught
+        if: always()
+        run: |
+          for f in missed caught timeout unviable; do echo "== $f"; cat "tmp/mutants/diff/mutants.out/$f.txt" 2>/dev/null || true; done
