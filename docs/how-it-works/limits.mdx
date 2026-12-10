@@ -20,7 +20,7 @@ The memory estimate cannot see what else is running: builds outside Kache, an ed
 - Once pressure clears, the ceiling stays put until readings have been calm for 10 seconds, then grows by a quarter of the pool every 10 seconds up to the whole pool. Any reading that is not calm restarts that wait, so readings that alternate never raise it.
 - A reading that cannot be taken leaves the ceiling where it is and also restarts the wait.
 
-Slots held by running tests still count against the ordinary request, so a test waiting on a compile cannot stall it: that compile fits in the compile reserve whatever the ceiling. On macOS, warning and critical are the kernel's pressure levels. On Linux, warning is memory PSI with some task stalled on memory for at least 10% of the last ten seconds, and critical is every task stalled for that long. The reading comes from the process's cgroup when it has its own `memory.pressure`, and from the host otherwise. Other systems have no reading, so their ceiling stays at the whole pool. Set `cache.scheduler_memory_pressure = false` or `KACHE_SCHEDULER_MEMORY_PRESSURE=0` to turn the check off; that build then ignores the ceiling and does not move it. Kache releases before the ceiling ask for the whole pool under pressure instead.
+Slots held by running tests still count against the ordinary request, so a test waiting on a compile cannot stall it: that compile fits in the compile reserve whatever the ceiling. On macOS, warning and critical are the kernel's pressure levels. On Linux, warning is memory PSI with some task stalled on memory for at least 10% of the last ten seconds, and critical is every task stalled for that long. The reading comes from the process's cgroup when it has its own `memory.pressure`, and from the host otherwise. On Windows, warning is less than 10% of physical memory available or of the commit limit left, and critical is less than 5%. Available memory includes the standby cache Windows can hand back at once. Other systems have no reading, so their ceiling stays at the whole pool. Set `cache.scheduler_memory_pressure = false` or `KACHE_SCHEDULER_MEMORY_PRESSURE=0` to turn the check off; that build then ignores the ceiling and does not move it. Kache releases before the ceiling ask for the whole pool under pressure instead.
 
 Compiles and test binaries queue for regular slots across builds that share the
 cache directory, including worktrees and separate target directories. Requests
@@ -73,6 +73,26 @@ fallback applies when the scheduler directory cannot be used. Set
 scheduler off. Test-runner lease waits keep their own limits.
 
 Two cargo processes that miss the same crate still share one real compile when the first stores an entry the second can restore. Distinct target directories remain required.
+
+### CPU load
+
+A free slot is not a free core. The pool has one slot per logical CPU, but other builds, test runs, an editor and rustc's own codegen threads use the same cores. Once more threads are ready to run than there are cores, another compile does not make the build faster; every process on the machine waits longer for a core. The CPU load check keeps a ceiling on the slots compiles hold for this, shared the same way, and ordinary admission then keeps within the lower of the two ceilings. It is off by default. Set `cache.scheduler_cpu_load = true` or `KACHE_SCHEDULER_CPU_LOAD=1` to turn it on.
+
+Once a second, a wrapper admitting a compile reads how many threads wait for a CPU, per core, and how many cores sat idle since the last reading. The waiting threads are averaged with the earlier readings, the newest counting a quarter; the idle cores the same way, the newest second counting half.
+
+- At least three waiting threads per core, with less than one core idle: the CPUs are oversubscribed, and the ceiling falls by an eighth, at least one slot, down to one slot. While more slots are held than an earlier fall left, it waits for those compiles to finish instead of falling again.
+- Fewer than two waiting threads per core, or at least one core idle, while a compile waits on the ceiling: it grows by half the idle cores or a quarter of itself, whichever is more, at least one slot, up to the whole pool.
+- Otherwise it stays, so readings near the thresholds do not move it up and down.
+
+Some queueing is normal and is not throttled. On a 16-core machine, one to four concurrent `cargo build -j 16` with nothing else running kept 0.15 to 0.8 threads per core waiting on average, and at most 1.6 at the 90th percentile, so builds alone stay below both thresholds. The first reading starts at the whole pool. After more than 5 seconds without a compile asking, the ceiling stays where it was until a new second has been measured.
+
+A thread waits for a core whatever its priority, and a core is busy whatever the priority of the thread running on it. A compile admitted beside lower-priority work, such as a test run at below-normal priority, still competes with it for the cores: one of them waits, and neither finishes sooner. Every waiting thread therefore counts, and that work is not free capacity.
+
+- Windows: the threads that are ready to run but not running, from `NtQuerySystemInformation(SystemProcessInformation)`, as Task Manager reads them, leaving out the idle process, whose threads stand ready whenever their CPUs are busy. Idle time from `GetSystemTimes`.
+- Linux: `procs_running` from `/proc/stat` above the CPU count. Pressure stall information is not used: its share of time some task waited saturates at one waiting thread per core, below the thresholds. Idle time from the `cpu` line of `/proc/stat`, where time waiting for I/O counts as idle.
+- macOS: the one-minute load average above the CPU count, as macOS exposes no current run queue, so the ceiling reacts tens of seconds later there. Idle time from the host's CPU load ticks.
+
+These readings cover the whole machine. A build whose pool is not the machine's CPU count, because of an affinity mask or a cgroup CPU quota, neither uses nor moves this ceiling.
 
 ## Daemon pipelines
 

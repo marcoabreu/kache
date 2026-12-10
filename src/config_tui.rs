@@ -2194,6 +2194,7 @@ mod tests {
                 restore_max_size: None,
                 auto_recover_targets: None,
                 scheduler_memory_pressure: None,
+                scheduler_cpu_load: None,
                 auto_clean_unused_units_days: None,
                 auto_clean_superseded_executables: None,
                 auto_clean_outdated_units: None,

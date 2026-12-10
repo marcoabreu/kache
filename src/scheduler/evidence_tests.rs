@@ -48,6 +48,53 @@ fn decisions_distinguish_admission_timeout_unavailability_and_cancellation() {
 }
 
 #[test]
+fn capacity_decisions_record_the_lowest_cpu_load_ceiling() {
+    let _counts = InvocationScope::enter(Instant::now());
+    let _pressure = pressure::InvocationPressureScope::enter(false);
+    let _load = load::InvocationLoadScope::enter(true);
+    let cache = tempfile::tempdir().unwrap();
+    let scheduler = scheduler(cache.path(), 4);
+    let _held = scheduler.acquire_permit(1).unwrap();
+    let unread = take_scheduler_decisions().pop().unwrap();
+    assert_eq!(unread.cpu_ceiling, None, "no counters: no CPU ceiling");
+
+    load::force(Some(Some(load::Counters {
+        idle: 0,
+        total: 0,
+        waiting: 0.0,
+        cpus: 4,
+    })));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            load::force(Some(None));
+        }
+    }
+    let _reset = Reset;
+    let now = queue::millis(SystemTime::now());
+    fs::write(scheduler.root.join("load"), format!("2 4 {now} 0 0 - -")).unwrap();
+    let _second = scheduler.acquire_permit(1).unwrap();
+    let admitted = take_scheduler_decisions().pop().unwrap();
+    assert_eq!(admitted.outcome, SchedulerOutcome::Admitted);
+    assert_eq!(admitted.cpu_ceiling, Some(2));
+    assert_eq!(
+        admitted.requested_slots,
+        Some(3),
+        "its slot and two above the ceiling"
+    );
+    assert_eq!(admitted.pressure_ceiling, Some(4));
+    {
+        let _off = load::InvocationLoadScope::enter(false);
+        assert!(scheduler.acquire_permit(1).is_some());
+        assert_eq!(take_scheduler_decisions().pop().unwrap().cpu_ceiling, None);
+    }
+    fs::write(scheduler.root.join("load"), format!("1 4 {now} 0 0 - -")).unwrap();
+    assert!(scheduler.acquire_permit(1).is_none(), "a full ceiling");
+    let waited = take_scheduler_decisions().pop().unwrap();
+    assert_eq!(waited.cpu_ceiling, Some(1));
+}
+
+#[test]
 fn recovery_records_observed_pressure_and_extra_capacity() {
     let _counts = InvocationScope::enter(Instant::now());
     let _pressure = pressure::InvocationPressureScope::enter(true);

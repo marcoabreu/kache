@@ -59,9 +59,14 @@ pub struct SchedulerDecision {
     /// None means admission did not ask for a reading (or checks were off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure: Option<SchedulerPressure>,
-    /// Lowest ceiling used across admission scans.
+    /// Lowest memory pressure ceiling used across admission scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_ceiling: Option<u32>,
+    /// Lowest CPU load ceiling used across admission scans. None when
+    /// admission read no CPU load (checks off, or a pool that is not the
+    /// machine's CPU count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_ceiling: Option<u32>,
     /// The actual priority used to assign the queue rank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,

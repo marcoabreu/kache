@@ -666,6 +666,12 @@ pub struct Config {
     /// `KACHE_SCHEDULER_MEMORY_PRESSURE=0`/`=false` or `[cache]
     /// scheduler_memory_pressure = false` to disable.
     pub scheduler_memory_pressure: bool,
+    /// While three or more threads per core wait for a CPU, ordinary
+    /// admission keeps compiles within a shared ceiling of permit slots that
+    /// falls until fewer wait and grows back below two per core. Off by
+    /// default. Set via `KACHE_SCHEDULER_CPU_LOAD=1` or
+    /// `[cache] scheduler_cpu_load = true`; `=0`/`=false` turns it off again.
+    pub scheduler_cpu_load: bool,
     /// Let the daemon remove, from target directories still in use, build
     /// units no build has read for this many days (default `30`; `0`
     /// disables it). Set via `KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS` or
@@ -1110,6 +1116,8 @@ pub struct CacheFileConfig {
     pub auto_recover_targets: Option<bool>,
     /// See [`Config::scheduler_memory_pressure`].
     pub scheduler_memory_pressure: Option<bool>,
+    /// See [`Config::scheduler_cpu_load`].
+    pub scheduler_cpu_load: Option<bool>,
     /// See [`Config::auto_clean_unused_units_days`].
     pub auto_clean_unused_units_days: Option<u64>,
     /// See [`Config::auto_clean_superseded_executables`].
@@ -1581,6 +1589,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_AUTO_RECOVER_MIN_FREE_BYTES",
     "KACHE_AUTO_RECOVER_TARGETS",
     "KACHE_SCHEDULER_MEMORY_PRESSURE",
+    "KACHE_SCHEDULER_CPU_LOAD",
     "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
     "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
     "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
@@ -1745,6 +1754,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "KACHE_SCHEDULER_MEMORY_PRESSURE",
         "cache.scheduler_memory_pressure",
     ),
+    ("KACHE_SCHEDULER_CPU_LOAD", "cache.scheduler_cpu_load"),
     (
         "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
         "cache.auto_clean_unused_units_days",
@@ -2639,6 +2649,7 @@ impl Config {
         let auto_recover_targets = Self::auto_recover_targets_enabled_for(invocation, &file_config);
         let scheduler_memory_pressure =
             Self::scheduler_memory_pressure_enabled_for(invocation, &file_config);
+        let scheduler_cpu_load = Self::scheduler_cpu_load_enabled_for(invocation, &file_config);
         let auto_clean_unused_units_days =
             Self::auto_clean_unused_units_days_for(invocation, &file_config);
         let auto_clean_superseded_executables =
@@ -2819,6 +2830,7 @@ impl Config {
             auto_recover_min_free_bytes,
             auto_recover_targets,
             scheduler_memory_pressure,
+            scheduler_cpu_load,
             auto_clean_unused_units_days,
             auto_clean_superseded_executables,
             auto_clean_outdated_units,
@@ -3946,6 +3958,25 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.scheduler_memory_pressure)
             .unwrap_or(true)
+    }
+
+    /// CPU-load admission, off by default.
+    /// `KACHE_SCHEDULER_CPU_LOAD` (env wins; `0`/`false` is off, anything
+    /// else on), else `[cache] scheduler_cpu_load`, else off.
+    fn scheduler_cpu_load_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_SCHEDULER_CPU_LOAD", ignore_env) {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.scheduler_cpu_load)
+            .unwrap_or(false)
     }
 
     /// Idle-target cleanup age in days, `0` (off) by default.

@@ -239,7 +239,8 @@ def environment(args, binary, batch, project):
         "KACHE_CONFIG": str(batch / "kache.toml"),
         "KACHE_HOST_CONFIG": str(batch / "kache.toml"),
         "KACHE_LOCAL_ONLY": "1", "KACHE_SCHEDULER": "1",
-        "KACHE_SCHEDULER_MEMORY_PRESSURE": "1", "KACHE_PROGRESS": "0",
+        "KACHE_SCHEDULER_MEMORY_PRESSURE": "1", "KACHE_SCHEDULER_CPU_LOAD": "0",
+        "KACHE_PROGRESS": "0",
         "KACHE_DAEMON_PUBLISH": "0", "KACHE_TRUST_DAEMON_EXECUTION": "0",
         "KACHE_BLAZE": "0", "KACHE_EVENT_ROOT": str(project), "CI": "1",
     })
@@ -279,6 +280,7 @@ def run_batch(args, label, binary, sample_index, scenario, expected_pair):
     batch.mkdir()
     (batch / "kache.toml").write_text(
         '[cache]\nlocal_only = true\nscheduler = true\nscheduler_memory_pressure = true\n'
+        'scheduler_cpu_load = false\n'
         'daemon_publish = false\ntrust_daemon_execution = false\n'
         'auto_gc = false\nauto_recover_targets = false\n'
     )

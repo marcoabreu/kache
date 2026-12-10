@@ -20,7 +20,10 @@
 //!
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
-//! lasts and grows back once it has cleared. After a capacity wait reaches
+//! lasts and grows back once it has cleared. With `[cache]
+//! scheduler_cpu_load` on, a second shared ceiling falls while threads queue
+//! for the CPUs and grows back once they do not (see [`load`]); admission
+//! keeps within the lower of the two. After a capacity wait reaches
 //! its limit, recovery admits at most one extra compile and two extra
 //! weighted slots. Linux cgroup-v2 limits are logged for diagnostics.
 //!
@@ -42,6 +45,7 @@
 //! [`lease_covers`].
 
 mod budget;
+pub(crate) mod load;
 mod permit_wait;
 pub(crate) mod pressure;
 mod priority;
@@ -836,8 +840,9 @@ impl Scheduler {
     }
 
     /// Free slots an ordinary compile of `weight` waits for: its weight and
-    /// the slots above the memory pressure ceiling (see [`pressure::ask`]),
-    /// capped by [`compile_need`] at what tests leave.
+    /// the slots above the lower of the memory pressure ceiling and the CPU
+    /// load ceiling (see [`pressure::ask`] and [`load`]), capped by
+    /// [`compile_need`] at what tests leave.
     fn observed_need(
         &self,
         request: &Request,
@@ -846,6 +851,10 @@ impl Scheduler {
         saved_for_tests: u32,
     ) -> u32 {
         let (ceiling, level) = pressure::ceiling_observed(&self.root, self.pool_size);
+        let cpu = load::ceiling_observed(&self.root, self.pool_size, || {
+            let held = self.held_slots();
+            (held, held.saturating_add(weight))
+        });
         request
             .recovering
             .set(level == Some(pressure::Level::Calm) && ceiling < self.pool_size);
@@ -856,6 +865,9 @@ impl Scheduler {
                 .pressure_ceiling
                 .map_or(ceiling, |old| old.min(ceiling)),
         );
+        if let Some(cpu) = cpu {
+            evidence.cpu_ceiling = Some(evidence.cpu_ceiling.map_or(cpu, |old| old.min(cpu)));
+        }
         if let Some(level) = level {
             let level = match level {
                 pressure::Level::Calm => SchedulerPressure::Calm,
@@ -877,7 +889,11 @@ impl Scheduler {
             });
         }
         compile_need(
-            pressure::ask(weight, self.pool_size, ceiling),
+            pressure::ask(
+                weight,
+                self.pool_size,
+                cpu.map_or(ceiling, |cpu| cpu.min(ceiling)),
+            ),
             self.pool_size,
             waited,
             || tests_held(&self.root).saturating_add(saved_for_tests),
@@ -1000,16 +1016,20 @@ impl Scheduler {
             return None;
         }
         *noticed = true;
-        let busy = (0..self.pool_size)
-            .filter(|&index| slot_is_held(&self.permit_path(index)) == Some(true))
-            .count() as u32;
         Some(test_wait_notice(
             waited,
             need,
             &test_holders(&self.root),
-            busy.saturating_sub(tests_held(&self.root)),
+            self.held_slots().saturating_sub(tests_held(&self.root)),
             kache_store::markers::now_epoch_secs(),
         ))
+    }
+
+    /// Slots of the pool another handle holds: compiles' and tests'.
+    fn held_slots(&self) -> u32 {
+        (0..self.pool_size)
+            .filter(|&index| slot_is_held(&self.permit_path(index)) == Some(true))
+            .count() as u32
     }
 
     /// Take slots above the compile reserve for a test binary.
@@ -4693,6 +4713,103 @@ mod tests {
         let permit = scheduler.acquire_permit(0).unwrap();
         assert_eq!(permit._slots.len(), 1);
         assert_eq!(permits_in_use(dir.path()), Some(1));
+    }
+
+    /// Turns the CPU load check on and pins the reading this thread takes
+    /// until dropped.
+    struct PinnedLoad {
+        _on: load::InvocationLoadScope,
+    }
+
+    impl PinnedLoad {
+        fn new(idle: u64, total: u64, waiting: f64, cpus: u32) -> Self {
+            load::force(Some(Some(load::Counters {
+                idle,
+                total,
+                waiting,
+                cpus,
+            })));
+            Self {
+                _on: load::InvocationLoadScope::enter(true),
+            }
+        }
+    }
+
+    impl Drop for PinnedLoad {
+        fn drop(&mut self) {
+            load::force(Some(None));
+        }
+    }
+
+    #[test]
+    fn compiles_stay_within_the_cpu_load_ceiling_and_its_moves() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 4);
+        let load = scheduler.root.join("load");
+        let now = queue::millis(SystemTime::now());
+        fs::write(&load, format!("2 4 {now} 0 0 - -")).unwrap();
+        let busy = PinnedLoad::new(0, 0, 0.0, 4);
+        let first = scheduler.acquire_permit(1).unwrap();
+        let second = scheduler.acquire_permit(1).unwrap();
+        assert!(scheduler.acquire_permit(1).is_none(), "a ceiling of two");
+        assert_eq!(permits_in_use(dir.path()), Some(2));
+        drop(busy);
+        // The last reading was a second ago; the CPUs were busy since, and
+        // no thread waited for one.
+        fs::write(&load, format!("2 4 {} 0 0 - -", now - 1_000)).unwrap();
+        let busy = PinnedLoad::new(0, 400, 0.0, 4);
+        let third = scheduler.acquire_permit(1).unwrap();
+        assert!(scheduler.acquire_permit(1).is_none(), "grown by one");
+        drop(busy);
+        // Three threads waited per core: oversubscribed.
+        fs::write(&load, format!("3 4 {} 0 0 - -", now - 1_000)).unwrap();
+        let _queued = PinnedLoad::new(0, 400, 12.0, 4);
+        assert!(scheduler.acquire_permit(1).is_none());
+        let stored = fs::read_to_string(&load).unwrap();
+        assert!(stored.starts_with("2 4 "), "cut by one: {stored:?}");
+        drop((first, second, third));
+    }
+
+    #[test]
+    fn the_lower_of_the_two_ceilings_admits() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("load"), format!("6 8 {now} 0 0 - -")).unwrap();
+        let _load = PinnedLoad::new(0, 0, 0.0, 8);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let held: Vec<_> = (0..4)
+            .map(|_| scheduler.acquire_permit(1).unwrap())
+            .collect();
+        assert!(
+            scheduler.acquire_permit(1).is_none(),
+            "the memory ceiling of 4 is below the CPU ceiling of 6"
+        );
+        drop(held);
+        drop(_warning);
+        // An open memory ceiling, as before the warning.
+        fs::remove_file(scheduler.root.join("pressure")).unwrap();
+        let _calm = PinnedPressure::new(Level::Calm);
+        let held: Vec<_> = (0..6)
+            .map(|_| scheduler.acquire_permit(1).unwrap())
+            .collect();
+        assert!(
+            scheduler.acquire_permit(1).is_none(),
+            "the CPU ceiling of 6 is below the open memory ceiling"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_pool_that_is_not_the_machines_cpus_ignores_the_cpu_load() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 4);
+        let _load = PinnedLoad::new(0, 0, 0.0, 8);
+        let held: Vec<_> = (0..4)
+            .map(|_| scheduler.acquire_permit(1).unwrap())
+            .collect();
+        assert!(!scheduler.root.join("load").exists());
+        drop(held);
     }
 
     #[cfg(target_os = "linux")]

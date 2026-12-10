@@ -1211,6 +1211,35 @@ fn outdated_unit_cleanup_is_on_by_default_and_env_wins() {
 }
 
 #[test]
+fn cpu_load_admission_is_off_by_default_and_obeys_env_precedence() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let _config = set_kache_config_for_test(&config_path);
+    let _missing = NamedEnvGuard::remove("KACHE_SCHEDULER_CPU_LOAD");
+    assert!(!Config::load().unwrap().scheduler_cpu_load);
+    std::fs::write(&config_path, "[cache]\nscheduler_cpu_load = true\n").unwrap();
+    assert!(Config::load().unwrap().scheduler_cpu_load);
+    std::fs::write(&config_path, "[cache]\nscheduler_cpu_load = false\n").unwrap();
+    assert!(!Config::load().unwrap().scheduler_cpu_load);
+    let _on = NamedEnvGuard::set("KACHE_SCHEDULER_CPU_LOAD", "1");
+    assert!(Config::load().unwrap().scheduler_cpu_load);
+    drop(_on);
+    std::fs::write(&config_path, "[cache]\nscheduler_cpu_load = true\n").unwrap();
+    for off in ["0", "false", "FALSE"] {
+        let _off = NamedEnvGuard::set("KACHE_SCHEDULER_CPU_LOAD", off);
+        assert!(!Config::load().unwrap().scheduler_cpu_load, "{off}");
+    }
+    std::fs::write(
+        &config_path,
+        "[cache]\nignore_env = true\nscheduler_cpu_load = true\n",
+    )
+    .unwrap();
+    let _ignored = NamedEnvGuard::set("KACHE_SCHEDULER_CPU_LOAD", "0");
+    assert!(Config::load().unwrap().scheduler_cpu_load);
+}
+
+#[test]
 fn memory_pressure_admission_is_on_by_default_and_obeys_env_precedence() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
@@ -3606,6 +3635,7 @@ fn test_file_config_roundtrip() {
             restore_max_size: None,
             auto_recover_targets: None,
             scheduler_memory_pressure: None,
+            scheduler_cpu_load: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
@@ -4284,6 +4314,7 @@ fn test_config_store_dir() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_cpu_load: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4390,6 +4421,7 @@ fn test_config_index_db_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_cpu_load: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4492,6 +4524,7 @@ fn test_config_event_log_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_cpu_load: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4661,6 +4694,7 @@ fn test_config_socket_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_cpu_load: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -5505,6 +5539,7 @@ fn test_save_and_load_file_config() {
             restore_max_size: None,
             auto_recover_targets: None,
             scheduler_memory_pressure: None,
+            scheduler_cpu_load: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,

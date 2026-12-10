@@ -416,7 +416,8 @@
         "available_slots": { "type": "integer", "minimum": 0, "description": "Fewest free slots observed by an admission scan. Successful scans may stop once the request fits, so this is a lower bound." },
         "pool_slots": { "type": "integer", "minimum": 1 },
         "pressure": { "type": "string", "enum": ["calm", "warning", "critical", "unknown"], "description": "Strongest reading used during this completed attempt. Omitted when admission did not sample pressure or checking was disabled." },
-        "pressure_ceiling": { "type": "integer", "minimum": 1, "description": "Lowest admission ceiling observed during the attempt." },
+        "pressure_ceiling": { "type": "integer", "minimum": 1, "description": "Lowest memory pressure ceiling observed during the attempt." },
+        "cpu_ceiling": { "type": "integer", "minimum": 1, "description": "Lowest CPU load ceiling observed during the attempt. Omitted when admission read no CPU load." },
         "background": { "type": "boolean", "description": "Priority used to assign this request's queue rank." },
         "queued_ms": { "type": "integer", "minimum": 0, "description": "Time since the request received its first queue ticket. Omitted if it never queued or the queue was unavailable." },
         "recovery_slots": { "type": "integer", "minimum": 1 }
