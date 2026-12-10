@@ -1,0 +1,147 @@
+# Scratch run of `just check` on Linux for fix/host-config-keeps-service-daemon,
+# plus the changed-line mutants CI would run, and clippy plus the service
+# tests on macOS and Windows. Lives only on a fork scratch
+# branch; never part of the PR. Both jobs test the scratch commit's parent.
+name: just check (scratch)
+on:
+  push:
+    branches: ["scratch/just-check-host-config-keeps-service-daemon"]
+jobs:
+  just-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: versions
+        run: rustc --version && cargo --version && just --version && df -h . && nproc && git log --oneline -3
+      - name: new tests alone
+        run: |
+          cargo test -p kache --lib -- service::tests
+      - name: just check
+        run: just check
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 3
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          install_args: rust
+          cache: false
+      - uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2.85.2
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      - name: plan (as CI's mutation-plan)
+        run: |
+          set -o pipefail
+          mkdir -p tmp/mutants
+          python3 scripts/mutation-diff.py HEAD^1 HEAD > tmp/mutants/pr.diff
+          cargo mutants --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --list
+          cargo mutants --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --list --json |
+            python3 -c 'import json,sys; p=sys.stdin.read(); print("changed-line mutants:", len(json.loads(p)) if p.strip() else 0)'
+      - name: mutate changed Rust behavior (as CI's mutation-diff, one shard)
+        run: |
+          ./scripts/with-test-resources.sh cargo mutants \
+            --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --exclude 'crates/kache-proofs/**' \
+            --in-place --baseline run --caught --timeout 450 --build-timeout 600 \
+            --output tmp/mutants/diff
+      - name: print missed and caught
+        if: always()
+        run: |
+          for f in missed caught timeout unviable; do echo "== $f"; cat "tmp/mutants/diff/mutants.out/$f.txt" 2>/dev/null || true; done
+
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 3
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1
+      - name: versions
+        run: git log --oneline -2 && rustup show active-toolchain && cargo --version
+      - name: cargo clippy -p kache (compiles the non-Linux probe wiring)
+        run: cargo clippy -p kache --all-targets -- -D warnings
+      - name: service tests
+        run: cargo test -p kache --lib -- service::tests
+
+      - name: old rule restored by hand (decline any non-empty build host file); the three a_host_override tests must fail
+        shell: bash
+        run: |
+          set -uo pipefail
+          perl -0pi -e 's/(        return Ok\(true\);\n    \};\n    \/\/ The service)/        return Ok(true);\n    };\n    if true {\n        return Ok(false);\n    }\n    \/\/ The service/' src/service.rs
+          git diff --stat
+          git diff --quiet && { echo "patch did not apply"; exit 1; }
+          cargo test -p kache --lib -- service::tests::a_host_override > old-rule.log 2>&1; rc=$?
+          grep -E "^test |test result" old-rule.log
+          git checkout -- src/service.rs
+          echo "old-rule test rc $rc"
+          [ $rc -ne 0 ]
+      - name: measure startup ownership (before = main's src/service.rs, after = this branch)
+        shell: bash
+        run: |
+          set -u
+          export RUSTC_WRAPPER=
+          X=""; P=echo
+          if [ "$RUNNER_OS" = Windows ]; then X=.exe; P="cygpath -m"; fi
+          PY=$(command -v python3 || command -v python)
+          S=$($P "$RUNNER_TEMP")/m; mkdir -p "$S/after" "$S/before"
+          cargo build -q -p kache --bin kache --bin kache-engine
+          cp target/debug/kache$X target/debug/kache-engine$X "$S/after/"
+          git show HEAD~1:src/service.rs > src/service.rs
+          git diff --stat
+          cargo build -q -p kache --bin kache --bin kache-engine
+          cp target/debug/kache$X target/debug/kache-engine$X "$S/before/"
+          git checkout -- src/service.rs
+          UC=$($P "$HOME")/.config/kache/config.toml
+          mkdir -p "$(dirname "$UC")"
+          printf '[cache]\nlocal_max_size = "5GiB"\n' > "$UC"
+          printf '[cache]\nruntime_dir = "%s/moved"\n' "$S" > "$S/moved-host.toml"
+          echo "user config $UC: $(tr '\n' ' ' < "$UC")"
+          echo "moved host file: $(tr '\n' ' ' < "$S/moved-host.toml")"
+          "$S/after/kache$X" daemon install || echo "install rc $?"
+          for b in before after; do
+            for h in unset user moved; do
+              case $h in
+                unset) v=;;
+                user) v=$UC;;
+                moved) v=$S/moved-host.toml;;
+              esac
+              if [ $h = unset ]; then out=$(env -u KACHE_HOST_CONFIG "$S/$b/kache$X" --json daemon); else out=$(KACHE_HOST_CONFIG="$v" "$S/$b/kache$X" --json daemon); fi
+              printf '%s' "$out" | "$PY" -c 'import json,sys; d=json.load(sys.stdin); print(sys.argv[1], "| service_installed", d.get("service_installed"), "| socket", d.get("socket"), "| startup_log", d.get("startup_log"))' "$b KACHE_HOST_CONFIG=$h"
+            done
+          done
+          "$S/after/kache$X" daemon stop || true
+          "$S/after/kache$X" daemon uninstall || true
