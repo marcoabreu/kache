@@ -5452,10 +5452,12 @@ fn config_mismatch_warnings_name_both_sides_per_field() {
     let same = crate::config::ConfigFileProvenance {
         path: "/daemon-home/.config/kache/config.toml".into(),
         fingerprint: "daemon-fingerprint".to_string(),
+        host_path: None,
     };
     let other_path = crate::config::ConfigFileProvenance {
         path: "/cli-home/kache-repro.toml".into(),
         fingerprint: "client-fingerprint".to_string(),
+        host_path: None,
     };
 
     // Full agreement is silent.
@@ -5492,6 +5494,7 @@ fn config_mismatch_warnings_name_both_sides_per_field() {
     let changed = crate::config::ConfigFileProvenance {
         path: same.path.clone(),
         fingerprint: "changed-fingerprint".to_string(),
+        host_path: None,
     };
     let warnings = config_mismatch_warnings(&config, &changed, &eff);
     assert_eq!(warnings.len(), 1);
@@ -5613,6 +5616,7 @@ fn stats_show_a_read_only_daemon_to_a_writable_process() {
     let provenance = crate::config::ConfigFileProvenance {
         path: "/daemon-home/.config/kache/config.toml".into(),
         fingerprint: "daemon-fingerprint".to_string(),
+        host_path: None,
     };
     let mut snap = StatsSnapshot::default();
     snap.daemon_connected = true;
