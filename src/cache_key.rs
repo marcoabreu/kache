@@ -4451,7 +4451,11 @@ fn compute_key_into(
         is_native_windows_msvc_link(args, &rustc_version, cfg!(target_os = "windows"), |rustc| {
             get_rustc_version_for(rustc, invocation)
         })?;
-    let links = args.is_test || args.invokes_linker();
+    // rustc reads link arguments only when it runs the linker: not for an
+    // rlib, a staticlib or a check (`--emit=dep-info,metadata`, which
+    // `cargo check --tests` uses). `invokes_linker` fails closed: it splits
+    // comma-joined crate types and counts an omitted `--crate-type` as a link.
+    let links = args.emits_link() && (args.is_test || args.invokes_linker());
     for (key, value) in &codegen_opts {
         fold_field(&mut hasher, b"codegen_key:", key.as_bytes());
         if let Some(v) = value {
@@ -12886,27 +12890,21 @@ fn fold_windows_link_argument_order<H: KeyFold>(hasher: &mut H, args: &RustcArgs
     }
 }
 
-/// What a native MSVC link keys in place of a compiled resource's path.
+/// What a native MSVC link, or a unit that runs no linker, keys in place of a
+/// compiled resource's path ([`codegen_link_argument`]).
 const WINDOWS_RESOURCE_ARGUMENT: &str = "kache-windows-resource";
 
-/// What a native MSVC link keys in place of a `/MANIFESTINPUT` file's path.
+/// What a native MSVC link, or a unit that runs no linker, keys in place of a
+/// `/MANIFESTINPUT` file's path ([`codegen_link_argument`]).
 const WINDOWS_MANIFEST_ARGUMENT: &str = "kache-windows-manifest-input";
 
 /// The text a `-C link-arg` value folds as in the generic codegen fields.
 ///
-/// A value that names one Windows link input alone
-/// ([`keyed_windows_link_input`]) folds as that input's constant in two
-/// cases. On a native MSVC `link` the identity keys the file's bytes and its
-/// place among the link arguments, so its path adds nothing but the
-/// directory it sits in. On a compile that runs no linker (an rlib, a
-/// staticlib, a metadata-only check) rustc reads no link argument at all, so
-/// nothing of the file can reach the output. Cargo hands a build script's
-/// unsuffixed `cargo:rustc-link-arg` to every unit of the package, the
-/// library included, and the only way to reach a library's own unit-test
-/// binary is that unsuffixed form: a test binary that must embed an
-/// application manifest (`/MANIFESTINPUT:<package dir>/app.xml`) otherwise
-/// keyed the package's rlib, and the test, by the checkout's directory.
-/// Every other value folds as spelled.
+/// A Windows link input named alone ([`keyed_windows_link_input`]) folds as
+/// its constant where its path cannot reach the output: on a native MSVC link,
+/// whose identity keys the file's bytes and place instead, and on a compile
+/// that runs no linker, where rustc reads no link argument. Every other value
+/// folds as spelled.
 fn codegen_link_argument<'a>(
     key: &str,
     value: &'a str,
@@ -12919,49 +12917,26 @@ fn codegen_link_argument<'a>(
     }
 }
 
-/// The constant a `-C link-arg` value folds as when it is one Windows link
-/// input named alone by absolute path: a compiled resource
-/// ([`is_keyed_windows_resource`]) or `/MANIFESTINPUT:<file>`, the manifest
-/// LINK merges into the one it embeds. A native MSVC link keys either by its
-/// bytes and place in the identity ([`windows_link_identity_with_argument_files`]).
-fn keyed_windows_link_input(key: &str, value: &str) -> Option<&'static str> {
-    if is_keyed_windows_resource(key, value) {
-        return Some(WINDOWS_RESOURCE_ARGUMENT);
-    }
-    // One `link-arg` is one LINK argument, so one manifest input and no
-    // default library is the whole value.
-    (key == "link-arg"
-        && matches!(
-            crate::native_link_key::windows_link_argument_input_files(key, value),
-            Some(crate::native_link_key::WindowsLinkArgumentInputs { files, default_libraries })
-                if default_libraries.is_empty()
-                    && matches!(
-                        files.as_slice(),
-                        [crate::native_link_key::WindowsLinkInput::Manifest(_)]
-                    )
-        ))
-    .then_some(WINDOWS_MANIFEST_ARGUMENT)
-}
-
-/// Whether a `-C link-arg` value is one compiled resource (`.res`) named by
-/// absolute path and nothing else. A native MSVC link keys that file by its
-/// bytes and its place among the link arguments in the MSVC identity
+/// The constant a `-C link-arg` value folds as when it names one Windows link
+/// input by absolute path and nothing else: a compiled resource (`.res`) or a
+/// `/MANIFESTINPUT:<file>`. A native MSVC link keys that file by its bytes and
+/// its place among the link arguments in the MSVC identity
 /// ([`windows_link_identity_with_argument_files`]), and the linker reads
 /// nothing else of it, so the path itself stays out of the key. winresource
 /// and embed-resource print `<OUT_DIR>/resource.res` this way; folded as
 /// spelled, that path tied the link's key to one target directory.
-fn is_keyed_windows_resource(key: &str, value: &str) -> bool {
-    key == "link-arg"
-        && matches!(
-            crate::native_link_key::windows_link_argument_input_files(key, value),
-            Some(crate::native_link_key::WindowsLinkArgumentInputs { files, default_libraries })
-                if default_libraries.is_empty()
-                    && matches!(
-                        files.as_slice(),
-                        [crate::native_link_key::WindowsLinkInput::Resource(path)]
-                            if path.as_os_str() == value
-                    )
-        )
+fn keyed_windows_link_input(key: &str, value: &str) -> Option<&'static str> {
+    use crate::native_link_key::{WindowsLinkInput, windows_link_argument_input_files};
+    if key != "link-arg" {
+        return None;
+    }
+    // A `link-arg` value is one argument, so a lone resource is the whole value.
+    let inputs = windows_link_argument_input_files(key, value)?;
+    match inputs.files.as_slice() {
+        [WindowsLinkInput::Resource(_)] => Some(WINDOWS_RESOURCE_ARGUMENT),
+        [WindowsLinkInput::Manifest(_)] => Some(WINDOWS_MANIFEST_ARGUMENT),
+        _ => None,
+    }
 }
 
 fn windows_libpath_argument(value: &str) -> Result<Option<String>> {
