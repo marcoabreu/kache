@@ -1,0 +1,208 @@
+# Scratch run for fix/dylib-extern-stable-key: `just check` on Linux, the
+# named tests on Linux, macOS and Windows, a revert proof of the real-toolchain
+# test per platform, and the changed-line mutants as CI shards them. Lives
+# only on a fork scratch branch; never part of the PR. Every job tests the
+# scratch commit's parent.
+name: just check (scratch)
+on:
+  push:
+    branches: ["scratch/just-check-dylib-extern-stable-key"]
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: ""
+jobs:
+  just-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: versions
+        run: rustc --version && cargo --version && just --version && nproc && git log --oneline -3
+      - name: named tests
+        run: cargo test -p kache --lib -- extern_digest relinked_proc_macro a_proc_macro_relinked_by_rustc hash_extern link_stamps unstamped_digest pe_pdb apple_install_name
+      - name: just check
+        run: just check
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - name: install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup show active-toolchain
+      - name: versions
+        run: rustc --version && cargo --version && sw_vers && uname -m
+      - name: named tests
+        run: cargo test -p kache --lib -- extern_digest relinked_proc_macro a_proc_macro_relinked_by_rustc hash_extern link_stamps unstamped_digest pe_pdb apple_install_name
+      - name: real-toolchain test, 20 runs
+        run: |
+          set -o pipefail
+          for i in $(seq 1 20); do
+            cargo test -q -p kache --lib -- --exact cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key 2>&1 | tail -n 3 || exit 1
+            echo "run $i passed"
+          done
+      - name: take .dylib normalisation out
+        run: |
+          python3 - <<'EOF'
+          p = "src/extern_digest.rs"
+          s = open(p).read()
+          old = " || ext.eq_ignore_ascii_case(\"dylib\")"
+          assert s.count(old) == 1, s.count(old)
+          open(p, "w").write(s.replace(old, ""))
+          EOF
+          git diff
+      - name: the real-toolchain test fails at "relinked" without it
+        run: |
+          set +e
+          cargo test -p kache --lib -- --exact cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key 2>&1 | tee out.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F 'failed: relinked' out.txt
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - name: install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install 1.100.0 --profile minimal && rustup show active-toolchain
+      - name: versions
+        run: rustc --version && cargo --version && rustc -vV | grep host
+      - name: named tests
+        run: cargo test -p kache --lib -- extern_digest relinked_proc_macro a_proc_macro_relinked_by_rustc hash_extern link_stamps unstamped_digest pe_pdb apple_install_name
+      - name: real-toolchain test, 20 runs
+        run: |
+          set -o pipefail
+          for i in $(seq 1 20); do
+            cargo test -q -p kache --lib -- --exact cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key 2>&1 | tail -n 3 || exit 1
+            echo "run $i passed"
+          done
+      - name: take .dll normalisation out
+        run: |
+          python - <<'EOF'
+          p = "src/extern_digest.rs"
+          s = open(p).read()
+          old = "ext.eq_ignore_ascii_case(\"dll\") || "
+          assert s.count(old) == 1, s.count(old)
+          open(p, "w").write(s.replace(old, ""))
+          EOF
+          git diff
+      - name: the real-toolchain test fails at "relinked" without it
+        run: |
+          set +e
+          cargo test -p kache --lib -- --exact cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key 2>&1 | tee out.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F 'failed: relinked' out.txt
+  mutation-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+          install_args: rust
+      - uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2.85.2
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      - id: plan
+        run: |
+          set -o pipefail
+          mkdir -p tmp/mutants
+          # The PR's diff: the PR head against upstream main, the second parent
+          # of the merge commit under it.
+          git log --oneline -1 HEAD~1^2
+          python3 scripts/mutation-diff.py HEAD~1^2 HEAD > tmp/mutants/pr.diff
+          count="$(cargo mutants --workspace --all-features --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --list --json |
+            python3 -c 'import json,sys; p=sys.stdin.read(); print(len(json.loads(p)) if p.strip() else 0)')"
+          matrix="$(python3 -c 'import json,sys; n=int(sys.argv[1]); t=max(1,(n+9)//10); print(json.dumps({"include":[{"index":i,"display":i+1,"total":t} for i in range(t)]},separators=(",",":")))' "$count")"
+          echo "changed-line mutants: $count"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mutation-diff-plan
+          path: tmp/mutants/pr.diff
+          retention-days: 14
+  mutation-diff:
+    name: mutants ${{ matrix.display }}/${{ matrix.total }}
+    runs-on: ubuntu-latest
+    needs: mutation-plan
+    if: needs.mutation-plan.outputs.count != '0'
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.mutation-plan.outputs.matrix) }}
+    env:
+      CARGO_INCREMENTAL: "1"
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - name: check out the PR tree (the scratch commit's parent)
+        run: git checkout -q --detach HEAD~1 && git log --oneline -3
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mutation-diff-plan
+          path: tmp/mutants
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+          install_args: rust
+      - uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2.85.2
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      - name: mutate changed Rust behaviour
+        timeout-minutes: 45
+        run: |
+          test -s tmp/mutants/pr.diff
+          ./scripts/with-test-resources.sh cargo mutants --workspace --all-features \
+            --in-diff tmp/mutants/pr.diff \
+            --exclude 'crates/kache-core/**' --exclude 'crates/kache-service/**' --exclude 'crates/kache-proofs/**' \
+            --shard '${{ matrix.index }}/${{ matrix.total }}' --sharding round-robin --in-place \
+            --baseline "${{ matrix.index == 0 && 'run' || 'skip' }}" --caught \
+            --timeout 450 --build-timeout 600 --annotations github \
+            --output 'tmp/mutants/diff-${{ matrix.display }}'
+      - name: print missed mutations
+        if: always()
+        run: |
+          report='tmp/mutants/diff-${{ matrix.display }}/mutants.out/missed.txt'
+          if [ -f "$report" ]; then cat "$report"; fi
