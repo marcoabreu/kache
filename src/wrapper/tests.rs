@@ -7254,6 +7254,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 2,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(event_result_for_store_put(dup), EventResult::Dup));
     // At least one new blob -> Miss.
@@ -7261,6 +7262,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 1,
         new_blobs: 1,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(partial),
@@ -7271,6 +7273,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 0,
         duplicate_blobs: 0,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(empty),
@@ -9739,6 +9742,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
         output_blobs: 3,
         duplicate_blobs: 1,
         new_blobs: 2,
+        ..Default::default()
     };
     let hash_stats = FileHashStats {
         cache_hits: 4,
@@ -10034,6 +10038,7 @@ fn log_event_persists_same_key_lookup_rejection() {
                 output_blobs: 2,
                 duplicate_blobs: 0,
                 new_blobs: 2,
+                ..Default::default()
             })
             .lookup_rejection(
                 "matching entry lacks dep-info required by this invocation".to_string(),
@@ -10071,6 +10076,7 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
         output_blobs: 1,
         duplicate_blobs: 0,
         new_blobs: 1,
+        ..Default::default()
     };
     let write = |result, put| {
         log_event(
@@ -10096,6 +10102,49 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
         [false, true, false, false, false]
     );
     assert!(events.iter().all(|event| event.daemon_store_ms == 0));
+}
+
+#[test]
+fn store_events_carry_the_store_parts_and_the_time_around_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let ms = std::time::Duration::from_millis;
+    log_event(
+        &config,
+        EventInputs::new("/repo", "foo", EventResult::Miss, 200)
+            .store_ms(90)
+            .store_put(StorePutResult {
+                output_blobs: 1,
+                new_blobs: 1,
+                stage: ms(11),
+                hash: ms(12),
+                publish: ms(13),
+                index: ms(14),
+                lock_wait: ms(15),
+                durability: ms(16),
+                ..Default::default()
+            })
+            .store_prepare_ms(7)
+            .debug_bundle_ms(8)
+            .post_store_ms(9),
+    );
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    let event = &events[0];
+    assert_eq!(event.schema, 30);
+    assert_eq!(
+        [
+            event.store_prepare_ms,
+            event.debug_bundle_ms,
+            event.store_stage_ms,
+            event.store_hash_ms,
+            event.store_publish_ms,
+            event.store_index_ms,
+            event.store_lock_wait_ms,
+            event.store_durability_ms,
+            event.post_store_ms,
+        ],
+        [7, 8, 11, 12, 13, 14, 15, 16, 9]
+    );
 }
 
 /// `verify_compare` (schema 16) is read from the hit-qualification stash.
@@ -12328,11 +12377,16 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
 
     put("no_daemon", b"artifact-one");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "no_daemon");
+    let mut flushed = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "no_daemon", &mut flushed);
     assert_eq!(
         store.pending_durability().unwrap(),
         0,
         "without a daemon the entry is flushed here"
+    );
+    assert!(
+        flushed.durability > std::time::Duration::ZERO,
+        "{flushed:?}"
     );
 
     // A listening socket: the daemon owns the flush, so this leaves the
@@ -12346,16 +12400,23 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
     config.socket_path_override = Some(socket);
     put("with_daemon", b"artifact-two");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    let mut handed_off = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "with_daemon", &mut handed_off);
     assert_eq!(
         store.pending_durability().unwrap(),
         1,
         "a reachable daemon is left to flush it"
     );
+    assert_eq!(handed_off, StorePutResult::default());
     drop(listener);
 
     config.deferred_durability = false;
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    flush_or_hand_off_durability(
+        &config,
+        &store,
+        "with_daemon",
+        &mut StorePutResult::default(),
+    );
     assert_eq!(
         store.pending_durability().unwrap(),
         1,
