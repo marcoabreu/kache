@@ -346,9 +346,10 @@ rlib, Kache can reuse it across build directories. It checks that the rlib
 contains the individual objects and keys the library as a link does (described
 next), without its own directory. The restored rlib keeps the other build
 directory's object paths in its member names and debug records. A COFF library
-this digest cannot read is keyed by its exact bytes without member dates.
-Libraries packed whole and unrecognized archive formats retain their names and
-exact bytes in the rlib key. Direct links retain the
+this digest cannot read is keyed by its exact bytes without member dates. An
+rlib that holds no native objects, such as one that links its libraries with
+`-bundle`, is reused in the same way. Libraries packed whole and unrecognized
+archive formats retain their names and exact bytes in the rlib key. Direct links retain the
 archive path in this case. This applies only when Rust path normalization is on,
 the search path and `OUT_DIR` are absolute, and the resolved search directory
 stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
