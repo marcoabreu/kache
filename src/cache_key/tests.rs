@@ -11083,8 +11083,16 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v7\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v8_key = FileFingerprint {
         path: format!("static-ar-v8\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let legacy_v9_key = FileFingerprint {
+        path: format!("static-ar-v9\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v10\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -11108,6 +11116,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v7_key, "legacy-path-bound-bsd-elf-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v8_key, "legacy-path-bound-coff-sentinel")
+        .unwrap();
+    cache
+        .put(&legacy_v9_key, "legacy-path-bound-import-library-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("gnu-ar-v2:"));
@@ -11118,6 +11132,8 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-dwarf-sentinel");
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
+    assert_ne!(computed, "legacy-path-bound-coff-sentinel");
+    assert_ne!(computed, "legacy-path-bound-import-library-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -11199,6 +11215,72 @@ fn only_an_rlib_shares_identical_opaque_archive_bytes_across_checkouts() {
     assert!(hash(&right, StaticLibUse::Rlib).starts_with("path-ar-v1:"));
 }
 
+/// An rlib that unpacks an MSVC library `cc` built in another build directory
+/// gets the same loose variant: the library's own directory is left out of
+/// its member and object names. Its raw variant still keys the exact bytes,
+/// and a change to the code changes both.
+#[test]
+fn an_unpacked_msvc_library_keys_its_loose_variant_across_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |tree: &str, code: &[u8]| {
+        let out = dir.path().join(tree).join("debug/build/blake3/cf1e/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = out.join("blake3_avx512_assembly.lib");
+        let archive =
+            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
+        std::fs::write(&lib, archive).unwrap();
+        lib
+    };
+    let left = write("build-a", b"\x48\x31\xc0\xc3");
+    let right = write("other-build-b", b"\x48\x31\xc0\xc3");
+    let changed = write("build-c", b"\x48\x31\xc0\x90");
+    let split = |p: &Path| {
+        let digest = fh.hash_static_lib_for(p, StaticLibUse::LooseCoff).unwrap();
+        let (raw, loose) = digest.split_once('\0').expect("a loose variant");
+        (raw.to_owned(), loose.to_owned())
+    };
+    let (left_raw, left_loose) = split(&left);
+    let (right_raw, right_loose) = split(&right);
+    let (changed_raw, changed_loose) = split(&changed);
+    assert!(left_loose.starts_with("coff-rlib-v2:"), "{left_loose}");
+    assert_eq!(left_loose, right_loose);
+    assert_ne!(left_raw, right_raw);
+    assert_ne!(left_loose, changed_loose);
+    assert_ne!(left_raw, changed_raw);
+}
+
+/// An unpacked MSVC library the directory-free digest cannot read (here an
+/// object with an optional header) keeps the loose variant that leaves out
+/// only member dates.
+#[test]
+fn an_unpacked_msvc_library_the_portable_digest_refuses_keeps_the_date_free_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let mut bytes = crate::native_archive::indexed_coff_archive_for_tests(b"payload");
+    let object = bytes.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+    bytes[object + 16] = 1;
+    let loose = |tree: &str, bytes: &[u8]| {
+        let lib = dir.path().join(tree).join("probe.lib");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, bytes).unwrap();
+        let digest = fh
+            .hash_static_lib_for(&lib, StaticLibUse::LooseCoff)
+            .unwrap();
+        digest
+            .split_once('\0')
+            .expect("a loose variant")
+            .1
+            .to_owned()
+    };
+    let first = loose("first", &bytes);
+    assert!(first.starts_with("coff-rlib-v1:"), "{first}");
+    let header = object - 60;
+    assert_ne!(&bytes[header + 16..header + 28], b"1750000000  ");
+    bytes[header + 16..header + 28].copy_from_slice(b"1750000000  ");
+    assert_eq!(loose("redated", &bytes), first);
+}
+
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
 /// directory keys the archive by content; anything else stays resolved.
 #[cfg(unix)]
@@ -11259,6 +11341,117 @@ fn an_archive_linked_through_a_sealed_out_dir_counts_as_under_the_root() {
         oso_archive_use(&bin, Path::new("/opt/lib/libz.a"), &profile, &root),
         StaticLibUse::Linked
     );
+}
+
+/// `cc` writes the directory it built an MSVC library in into the library,
+/// at a length that moves every offset after it. A unit that links the
+/// library, or only names it in a check, keys it without that directory; a
+/// unit whose output copies its members stays bound to the path.
+#[test]
+fn a_linked_or_checked_msvc_library_keys_the_same_in_any_build_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let build = |checkout: &str, code: &[u8]| {
+        let out = dir.path().join(checkout).join("debug/build/ring-1/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let resolved = fh.resolve_path(&out).unwrap();
+        let lib = out.join("ring_core.lib");
+        std::fs::write(
+            &lib,
+            crate::native_archive::cc_msvc_archive_for_tests(resolved.to_str().unwrap(), code),
+        )
+        .unwrap();
+        lib
+    };
+    let short = build("a", b"code");
+    let long = build("a-much-longer-checkout-name", b"code");
+    assert_ne!(
+        std::fs::metadata(&short).unwrap().len(),
+        std::fs::metadata(&long).unwrap().len()
+    );
+    let hash = |lib: &Path, usage| fh.hash_static_lib_for(lib, usage).unwrap();
+    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
+        let digest = hash(&short, usage);
+        assert!(digest.starts_with("coff-ar-v1:"), "{usage:?}: {digest}");
+        assert_eq!(digest, hash(&long, usage), "{usage:?}");
+    }
+    // An rlib or staticlib copies the members, paths included.
+    for usage in [
+        StaticLibUse::Rlib,
+        StaticLibUse::Bundled,
+        StaticLibUse::LinkedAndBundled,
+    ] {
+        assert_ne!(hash(&short, usage), hash(&long, usage), "{usage:?}");
+    }
+    // An archive kache cannot read keeps its path in a check too.
+    let opaque = short.with_file_name("opaque.lib");
+    std::fs::write(&opaque, b"not an archive kache can read").unwrap();
+    assert!(hash(&opaque, StaticLibUse::Metadata).starts_with("path-ar-v1:"));
+    // Changed content keys differently, and so does another file name.
+    let changed = build("c", b"other code");
+    let renamed = short.with_file_name("ring_core_other.lib");
+    std::fs::copy(&short, &renamed).unwrap();
+    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
+        assert_ne!(hash(&short, usage), hash(&changed, usage), "{usage:?}");
+        assert_ne!(hash(&short, usage), hash(&renamed, usage), "{usage:?}");
+    }
+}
+
+/// A metadata-only compile of a library or staticlib only names the archive;
+/// one of a bin or test names it the way its link would. A unit that links
+/// the archive and also writes an rlib or staticlib copies it.
+#[test]
+fn an_archive_use_follows_what_the_unit_writes() {
+    let archive = Path::new("/w/target/debug/build/s-1/out/libfoo.a");
+    let use_of = |crate_types: &[&str], test: bool, emit: &str| {
+        let mut argv = vec!["rustc".to_string(), "src/lib.rs".to_string()];
+        for crate_type in crate_types {
+            argv.extend(["--crate-type".to_string(), (*crate_type).to_string()]);
+        }
+        argv.push(format!("--emit={emit}"));
+        if test {
+            argv.push("--test".to_string());
+        }
+        linked_archive_use(&RustcArgs::parse(&argv).unwrap(), archive, None)
+    };
+    let check = "dep-info,metadata";
+    let build = "dep-info,metadata,link";
+    for (crate_types, test, emit, expected) in [
+        (&["lib"][..], false, check, StaticLibUse::Metadata),
+        (&["staticlib"], false, check, StaticLibUse::Metadata),
+        (&["lib"], true, check, StaticLibUse::Linked),
+        (&["bin"], false, check, StaticLibUse::Linked),
+        (&["lib", "cdylib"], false, check, StaticLibUse::Linked),
+        (&["lib"], false, build, StaticLibUse::Rlib),
+        (&["staticlib"], false, build, StaticLibUse::Bundled),
+        (&["bin"], false, "link", StaticLibUse::Linked),
+        (&["cdylib"], false, build, StaticLibUse::Linked),
+        (&["lib"], true, build, StaticLibUse::Linked),
+        (
+            &["lib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["staticlib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["rlib", "bin"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+    ] {
+        assert_eq!(
+            use_of(crate_types, test, emit),
+            expected,
+            "{crate_types:?} test={test} emit={emit}"
+        );
+    }
 }
 
 /// A unit that does not link bundles the archive. A link reads it by path
@@ -11375,7 +11568,7 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
         ("static-ar-v8-bundled", &bundled),
-        ("static-ar-v8", &linked),
+        ("static-ar-v10", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -11403,7 +11596,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v8\0{}", fingerprint.path),
+            path: format!("static-ar-v10\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);
