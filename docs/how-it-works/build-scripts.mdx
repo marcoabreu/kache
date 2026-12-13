@@ -101,9 +101,11 @@ is restored only when all of these match:
 - for each machine-local root a recorded file spells and Kache could not
   rewrite, that root's value. A UTF-8 text file in which every path starts at
   `OUT_DIR`, the package directory, the target directory or the Cargo home
-  (web and Git URLs aside) is stored with placeholders and written back with
-  the current paths, so it does not tie the run to them. Any other file that
-  names one of those roots, or `KACHE_BASE_DIR`, ties the run to that root:
+  (web and Git URLs aside), and that holds no digit outside those paths, is
+  stored with placeholders and written back with the current paths, so it
+  does not tie the run to them. A number beside the paths can be derived from
+  one, such as its length or a hash, and would not follow it. Any other file
+  that names one of those roots, or `KACHE_BASE_DIR`, ties the run to that root:
   objects that name registry sources restore wherever the Cargo home is the
   same, and a file that names its own `OUT_DIR` restores only under that
   `OUT_DIR`. Text under `OUT_DIR` that names a root beside other paths ties

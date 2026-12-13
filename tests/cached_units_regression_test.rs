@@ -2172,6 +2172,80 @@ fn main() {
     make_writable(&fx.cache);
 }
 
+/// A build script writes its `OUT_DIR` beside values derived from it (its
+/// length, a sum of its bytes), and a file beside `OUT_DIR`, so its hermetic
+/// attempt is not sealed and every target directory takes the regular path.
+/// Written back with another `OUT_DIR`, the path would change and the
+/// derived values would not: the run must miss instead, and each binary must
+/// agree with the `OUT_DIR` its script saw.
+#[test]
+fn a_declined_hermetic_run_never_restores_a_path_beside_values_derived_from_it() {
+    let fx = fixture_from(|root| {
+        let write = |relative: &str, content: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"derives\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::env::var("OUT_DIR").unwrap();
+    let out_dir = std::path::Path::new(&out);
+    std::fs::write(out_dir.parent().unwrap().join("beside-out"), "").unwrap();
+    let sum: u64 = out.bytes().map(u64::from).sum();
+    std::fs::write(
+        out_dir.join("derived.rs"),
+        format!("const DIR: &str = {out:?};\nconst LEN: usize = {};\nconst SUM: u64 = {sum};\n", out.len()),
+    )
+    .unwrap();
+}
+"#,
+        );
+        write(
+            "src/main.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/derived.rs"));
+fn main() {
+    let sum: u64 = DIR.bytes().map(u64::from).sum();
+    if (LEN, SUM) == (DIR.len(), sum) {
+        println!("consistent");
+    } else {
+        println!("DIR={DIR} has length {} and sum {sum}, but LEN={LEN} SUM={SUM}", DIR.len());
+    }
+}
+"#,
+        );
+    });
+    let hermetic_config = write_hermetic_config(&fx.cache);
+    let hermetic = [("KACHE_CONFIG", hermetic_config.as_str())];
+    for name in ["first", "second-with-a-longer-name"] {
+        let target = target(&fx, name);
+        let mark = event_count(&fx.cache);
+        let output = run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &target,
+            &hermetic,
+        ));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "consistent",
+            "{name}"
+        );
+        assert_eq!(
+            results_for(&events_since(&fx.cache, mark), "build_script_run"),
+            vec!["miss"],
+            "{name}: a run whose text holds a number beside its OUT_DIR is bound to it"
+        );
+    }
+}
+
 /// Sealed hermetic directories are read-only; let the temporary directory go.
 fn make_writable(root: &Path) {
     use std::os::unix::fs::PermissionsExt;

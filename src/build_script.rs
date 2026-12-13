@@ -1363,8 +1363,11 @@ impl Environment {
     }
 
     /// Sort the recorded files by how they name machine-local roots. A text
-    /// file that names one (a pkg-config file's `prefix=`) is stored with
-    /// placeholders and written back with the restoring run's roots. So is
+    /// file that names one (a pkg-config file's `prefix=`) and holds no
+    /// number beside its paths is stored with placeholders and written back
+    /// with the restoring run's roots. A number may be derived from a path
+    /// (its length, a sum, a hash) and would still describe the recording
+    /// root, so such text keeps its bytes and binds like any other file. So is
     /// one under `OUT_DIR` that names other paths too, a leftover, and the
     /// roots it spelled are recorded apart (see [`leftovers`]). Any other
     /// file keeps its bytes, and the roots it spells are recorded: a
@@ -1390,7 +1393,7 @@ impl Environment {
                 continue;
             }
             let normalized = match self.rooted_text(&contents) {
-                Some(RootedText::Exact(normalized)) => normalized,
+                Some(RootedText::Exact(normalized)) if !holds_number(&normalized) => normalized,
                 // A file named outside OUT_DIR is a link input: it is read.
                 // A path left in the checkout would name the recording one
                 // to a reader kache does not see.
@@ -1601,6 +1604,23 @@ fn only_placeholder_paths(text: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Whether `normalized` text holds a digit that is not part of a path. A
+/// digit after a placeholder or a `${var}` reference in the same word
+/// belongs to it (`${KACHE_OUT_DIR}/lib64`, `-L${libdir}/lib64`).
+fn holds_number(normalized: &[u8]) -> bool {
+    let mut in_path = false;
+    for (index, &byte) in normalized.iter().enumerate() {
+        if ends_word(byte) {
+            in_path = false;
+        } else if normalized[index..].starts_with(b"${") {
+            in_path = true;
+        } else if byte.is_ascii_digit() && !in_path {
+            return true;
+        }
+    }
+    false
 }
 
 /// A byte that ends a word of a path list or a pkg-config line.
@@ -2062,10 +2082,10 @@ impl Run {
                         fold(&mut hasher, "embedded_root_value", value);
                     }
                 }
-                // Kache versions that cannot write the files back never
-                // compute this key.
+                // Kache versions that cannot write the files back, or that
+                // also rewrote text holding a number, never compute this key.
                 if prediction.rewrites_text {
-                    fold(&mut hasher, "rewrites_text", b"");
+                    fold(&mut hasher, "rewrites_text", b"without-numbers");
                 }
             }
         }
@@ -4079,12 +4099,12 @@ mod tests {
         assert_eq!(stored, mixed.as_bytes());
 
         // A URL names no local path; one that embeds a root still binds.
-        let pc = format!("prefix={}\nURL: https://libssh2.org/\n", out.display());
-        let (roots, stored) = classify_one(&env, "libssh2.pc", pc.as_bytes());
-        assert_eq!(roots.rewritten, vec!["libssh2.pc".to_string()]);
+        let pc = format!("prefix={}\nURL: https://www.libssh.org/\n", out.display());
+        let (roots, stored) = classify_one(&env, "libssh.pc", pc.as_bytes());
+        assert_eq!(roots.rewritten, vec!["libssh.pc".to_string()]);
         assert_eq!(
             stored,
-            b"prefix=${KACHE_OUT_DIR}\nURL: https://libssh2.org/\n"
+            b"prefix=${KACHE_OUT_DIR}\nURL: https://www.libssh.org/\n"
         );
         let pc = format!(
             "prefix={}\nURL: https://h{}/x\n",
@@ -4101,6 +4121,55 @@ mod tests {
         let (roots, stored) = classify_one(&env, "odd.txt", text.as_bytes());
         assert_eq!(roots.embedded, vec!["${KACHE_OUT_DIR}".to_string()]);
         assert_eq!(stored, text.as_bytes());
+    }
+
+    /// A number beside a path may be derived from it. Written back with
+    /// another root, the path would change and the number would not, so
+    /// such text keeps its bytes and binds the run to the roots it spells.
+    #[test]
+    fn text_holding_a_number_beside_its_paths_binds_instead_of_being_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let env = environment(&out, Path::new("/src/pkg"));
+        let spelled = out.display().to_string();
+
+        let derived = format!(
+            "const DIR: &str = r\"{spelled}\";\nconst LEN: usize = {};\n",
+            spelled.len()
+        );
+        let (roots, stored) = classify_one(&env, "derived.rs", derived.as_bytes());
+        assert!(roots.rewritten.is_empty());
+        assert_eq!(roots.embedded, vec!["${KACHE_OUT_DIR}".to_string()]);
+        assert_eq!(stored, derived.as_bytes());
+
+        let versioned = format!("prefix={spelled}\nVersion: 1.3.1\n");
+        let (roots, _) = classify_one(&env, "versioned.pc", versioned.as_bytes());
+        assert!(roots.rewritten.is_empty());
+        assert_eq!(roots.embedded, vec!["${KACHE_OUT_DIR}".to_string()]);
+
+        // Digits that continue a path belong to it.
+        let lib64 =
+            format!("prefix={spelled}\nlibdir=${{prefix}}/lib64\nLibs: -L${{libdir}} -lz\n");
+        let (roots, stored) = classify_one(&env, "lib64.pc", lib64.as_bytes());
+        assert_eq!(roots.rewritten, vec!["lib64.pc".to_string()]);
+        assert!(roots.embedded.is_empty());
+        assert_eq!(env.denormalize(&stored), lib64.as_bytes());
+    }
+
+    #[test]
+    fn a_digit_outside_a_path_is_a_number() {
+        assert!(!holds_number(
+            b"prefix=${KACHE_OUT_DIR}\nlibdir=${prefix}/lib64\n"
+        ));
+        assert!(!holds_number(b"Libs: -L${libdir}/lib64 -lz"));
+        assert!(!holds_number(
+            b"const DIR: &str = \"${KACHE_OUT_DIR}/x86_64\";"
+        ));
+        assert!(holds_number(b"const LEN: usize = 47;"));
+        assert!(holds_number(b"\"${KACHE_OUT_DIR}\",47"));
+        assert!(holds_number(b"${KACHE_OUT_DIR} hash=3f2a"));
+        assert!(holds_number(b"Version: 1.3.1"));
     }
 
     /// A write in the clock tick the run started in can be stamped before
