@@ -73,6 +73,14 @@ impl Fixture<'_> {
         self
     }
 
+    /// Call the edited function from `caller`, which the linked output keeps.
+    /// A linker may drop a function nothing calls, and where it also writes
+    /// the same bytes for the same input, the edit would change no output.
+    fn called_from(mut self, caller: &'static str) -> Self {
+        self.prelude = caller;
+        self
+    }
+
     /// Build the library as `target`, a line of its `[lib]` table.
     fn with_target(self, target: &str) -> Self {
         let manifest = self.project.join("Cargo.toml");
@@ -282,6 +290,15 @@ impl Fixture<'_> {
     }
 }
 
+/// The full spelling of a temporary directory. Kache imports incremental state
+/// only from a checkout spelled that way, but macOS reaches the directory
+/// through the `/var` link and Windows may shorten a name in it (`NAME~1`).
+/// Canonicalization adds the Windows device prefix, which no checkout has.
+fn full_path(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().canonicalize().unwrap();
+    PathBuf::from(kache_fs::paths::strip_verbatim_prefix(path.to_str().unwrap()).into_owned())
+}
+
 fn assert_result(event: &Value, result: &str) {
     assert_eq!(event["result"], result, "event: {event:#}");
 }
@@ -396,7 +413,8 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
-    let fixture = &Fixture::new(root.path(), cache.path(), "store-library", true).portable_build();
+    let fixture =
+        &Fixture::new(&full_path(&root), cache.path(), "store-library", true).portable_build();
     assert_result(&fixture.build(0, 1).0, "miss");
     let seed = fixture.build(1, 2);
     assert_stored_incremental(&seed);
@@ -409,7 +427,8 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
 
     // The event of a stored compile still tells where its state came from.
     let other = tempfile::tempdir().unwrap();
-    let receiver = Fixture::new(other.path(), cache.path(), "store-library", true).portable_build();
+    let receiver =
+        Fixture::new(&full_path(&other), cache.path(), "store-library", true).portable_build();
     assert_restored(&receiver, 4, 3);
     // An edit another checkout already compiled is restored, not compiled
     // again from an imported seed.
@@ -481,8 +500,12 @@ fn linked_outputs_are_published_from_the_seed_and_the_next_edit() {
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
     let fixture = |package| Fixture::new(root.path(), cache.path(), package, true).portable_build();
     for fixture in [
-        fixture("store-harness").test_harness(),
-        fixture("store-cdylib").with_target("crate-type = [\"cdylib\"]"),
+        fixture("store-harness")
+            .test_harness()
+            .called_from("#[test]\nfn calls() { std::hint::black_box(answer()); }\n"),
+        fixture("store-cdylib")
+            .with_target("crate-type = [\"cdylib\"]")
+            .called_from("#[unsafe(no_mangle)]\npub extern \"C\" fn calls() -> u64 { answer() }\n"),
         fixture("store-macro").with_target("proc-macro = true"),
     ] {
         assert_result(&fixture.build(0, 1).0, "miss");
